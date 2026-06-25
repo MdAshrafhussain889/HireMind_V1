@@ -12,12 +12,22 @@ export default function CandidateDashboard() {
   const token = useAuthStore((s) => s.accessToken)!;
   const user = useAuthStore((s) => s.user);
   const [attempts, setAttempts] = useState<AttemptSummary[]>([]);
-  const [assessmentId, setAssessmentId] = useState("");
+  const [assessmentInput, setAssessmentInput] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     api.myAttempts(token).then(setAttempts).finally(() => setLoading(false));
   }, [token]);
+
+  function extractUuid(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const uuidPattern = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    const match = trimmed.match(uuidPattern);
+    return match ? match[0] : null;
+  }
+
+  const assessmentId = extractUuid(assessmentInput);
 
   return (
     <div className="space-y-8">
@@ -41,10 +51,13 @@ export default function CandidateDashboard() {
         <div className="mt-4 flex flex-wrap gap-3">
           <input
             className="input-field max-w-md"
-            placeholder="Assessment UUID"
-            value={assessmentId}
-            onChange={(e) => setAssessmentId(e.target.value)}
+            placeholder="Paste assessment link or assessment ID"
+            value={assessmentInput}
+            onChange={(e) => setAssessmentInput(e.target.value)}
           />
+          {assessmentInput && !assessmentId && (
+            <p className="w-full text-xs text-red">Could not find a valid assessment ID in the input.</p>
+          )}
           {assessmentId && (
             <Link href={`/candidate/join/${assessmentId}`} className="btn-primary">
               Start Assessment

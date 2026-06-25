@@ -1,7 +1,9 @@
+import time
 from uuid import UUID
 from pathlib import Path
 import base64
 import binascii
+from datetime import datetime, timezone
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -20,8 +22,28 @@ VIOLATION_WEIGHTS = {
     "fullscreen_exit": 8,
     "multi_face": 15,
     "copy_paste": 12,
+    "devtools_opened": 15,
+    "audio_anomaly": 10,
+    "window_blur": 3,
     "other": 3,
 }
+
+RATE_WINDOW_SECONDS = 3.0
+_rate_tracker: dict[str, float] = {}
+
+
+def _rate_limit_key(attempt_id: UUID, event_type: str) -> str:
+    return f"{attempt_id}:{event_type}"
+
+
+def _check_rate_limit(attempt_id: UUID, event_type: str) -> bool:
+    key = _rate_limit_key(attempt_id, event_type)
+    now = time.time()
+    last = _rate_tracker.get(key, 0.0)
+    if now - last < RATE_WINDOW_SECONDS:
+        return False
+    _rate_tracker[key] = now
+    return True
 
 
 def _save_snapshot(attempt_id: UUID, frame_snapshot: str | None) -> str | None:
@@ -41,12 +63,39 @@ def _save_snapshot(attempt_id: UUID, frame_snapshot: str | None) -> str | None:
         raise HTTPException(status_code=413, detail="Snapshot is too large")
 
     MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
-    # Use timestamp-like UUID for stable uniqueness without trusting user filenames.
     from uuid import uuid4
     filename = f"{attempt_id}_{uuid4().hex}.jpg"
     path = MEDIA_ROOT / filename
     path.write_bytes(image_bytes)
     return f"/media/proctor/{filename}"
+
+
+def _compute_risk(events: List[ProctorEvent]) -> tuple[int, str, dict]:
+    now = datetime.now(timezone.utc)
+    counts: dict = {}
+    total_penalty = 0
+
+    for e in events:
+        counts[e.event_type] = counts.get(e.event_type, 0) + 1
+        raw_weight = VIOLATION_WEIGHTS.get(e.event_type, 3)
+
+        if e.timestamp:
+            age_hours = (now - e.timestamp).total_seconds() / 3600.0
+            decay = max(0.2, 1.0 - age_hours * 0.1)
+        else:
+            decay = 1.0
+
+        total_penalty += raw_weight * decay
+
+    total_penalty = round(total_penalty)
+
+    risk_level = "low"
+    if total_penalty >= 50:
+        risk_level = "high"
+    elif total_penalty >= 20:
+        risk_level = "medium"
+
+    return total_penalty, risk_level, counts
 
 
 @router.post("/event", status_code=201)
@@ -64,12 +113,15 @@ async def log_proctor_event(
     if current_user.role == "candidate" and attempt.candidate_id != current_user.id:
         raise HTTPException(status_code=403, detail="Access denied")
 
+    if not _check_rate_limit(attempt.id, payload.event_type):
+        raise HTTPException(status_code=429, detail="Rate limited")
+
     snapshot_url = _save_snapshot(attempt.id, payload.frame_snapshot)
 
     event = ProctorEvent(
         attempt_id=attempt.id,
         event_type=payload.event_type,
-        timestamp=payload.timestamp,
+        timestamp=datetime.now(timezone.utc),
         frame_snapshot_url=snapshot_url,
         metadata_=payload.metadata,
     )
@@ -115,17 +167,7 @@ def get_session_summary(
         .all()
     )
 
-    counts: dict = {}
-    total_penalty = 0
-    for e in events:
-        counts[e.event_type] = counts.get(e.event_type, 0) + 1
-        total_penalty += VIOLATION_WEIGHTS.get(e.event_type, 3)
-
-    risk_level = "low"
-    if total_penalty >= 50:
-        risk_level = "high"
-    elif total_penalty >= 20:
-        risk_level = "medium"
+    total_penalty, risk_level, counts = _compute_risk(events)
 
     return {
         "attempt_id": str(attempt_id),

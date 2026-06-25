@@ -5,7 +5,7 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from app.core.config import get_settings
 from app.core.database import Base, engine
-from app.api.routes import auth, assessments, ai, code, proctoring, reports, attempts, websocket
+from app.api.routes import auth, assessments, ai, code, proctoring, reports, attempts, websocket, admin
 
 # Import models so SQLAlchemy registers them
 import app.models.user  # noqa: F401
@@ -16,7 +16,7 @@ Path("media/proctor").mkdir(parents=True, exist_ok=True)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
-    title="SmartSkale HireMind AI",
+    title="HireMind AI",
     description="Enterprise AI Hiring & Assessment Platform — Backend API",
     version="1.0.0",
     docs_url="/docs",
@@ -26,7 +26,7 @@ app = FastAPI(
 # ── CORS ────────────────────────────────────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.frontend_url, "http://localhost:3000"],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -51,6 +51,42 @@ def create_tables():
             "Apply migrations using Alembic instead.",
             settings.environment,
         )
+
+
+@app.on_event("startup")
+def create_dev_user():
+    if settings.environment == "development":
+        from app.core.database import SessionLocal
+        from app.models.user import User
+        db = SessionLocal()
+        try:
+            user = db.query(User).filter(User.email == "dev@hiremind.ai").first()
+            if not user:
+                user = User(
+                    name="Dev User",
+                    email="dev@hiremind.ai",
+                    role="admin",
+                    is_active=True,
+                    is_verified=True,
+                )
+                db.add(user)
+                db.commit()
+        finally:
+            db.close()
+
+
+@app.on_event("startup")
+def check_ai_configuration():
+    """Warn on startup if the OpenAI API configuration is missing or malformed."""
+    key = (settings.openai_api_key or "").strip()
+    if not key:
+        logger.warning(
+            "OPENAI_API_KEY is not set. AI question generation and evaluation will fail."
+        )
+    elif len(key) < 20:
+        logger.warning("OPENAI_API_KEY looks too short. AI features may fail.")
+    if not (settings.openai_model or "").strip():
+        logger.warning("OPENAI_MODEL is empty. AI features will fail.")
 
 
 @app.on_event("startup")
@@ -81,6 +117,7 @@ app.include_router(proctoring.router)
 app.include_router(reports.router)
 app.include_router(attempts.router)
 app.include_router(websocket.router)
+app.include_router(admin.router)
 
 
 # ── Health check ─────────────────────────────────────────────────────────────
@@ -92,7 +129,7 @@ def health():
 @app.get("/", tags=["Health"])
 def root():
     return {
-        "service": "SmartSkale HireMind AI API",
+        "service": "HireMind AI API",
         "docs": "/docs",
         "health": "/health",
     }

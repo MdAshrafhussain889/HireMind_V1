@@ -1,5 +1,5 @@
 """
-AI Service — wraps OpenAI GPT-4o for:
+AI Service — wraps the official OpenAI API for:
   1. Question generation
   2. Candidate evaluation / scoring
 """
@@ -15,14 +15,18 @@ settings = get_settings()
 
 
 def _client() -> OpenAI:
-    return OpenAI(api_key=settings.openai_api_key)
+    import httpx
+    return OpenAI(
+        api_key=settings.openai_api_key,
+        timeout=httpx.Timeout(30.0, connect=10.0),
+    )
 
 
 # ── Question Generation ───────────────────────────────────────────────────────
 
 QUESTION_GEN_SYSTEM = """You are an expert technical interviewer at a top tech company.
 Generate high-quality assessment questions in strict JSON format only.
-No markdown, no extra text — pure JSON array."""
+No markdown, no extra text, no numbering like (Question 1) in the prompt — pure JSON array."""
 
 QUESTION_GEN_TEMPLATE = """Generate {count} {type} questions for a {role} role.
 Skills required: {skills}
@@ -31,7 +35,7 @@ Difficulty: {difficulty}
 Return a JSON array of objects. Each object must have:
 - "type": "{type}"
 - "difficulty": "{difficulty}"
-- "prompt": <question text>
+- "prompt": <question text — do not include numbering like (Question 1)>
 - "options": <array of 4 strings for MCQ, null for others>
 - "correct_answer": <correct option index 0-3 for MCQ, reference solution for coding/sql>
 - "test_cases": <array of {{"input": "...", "expected_output": "..."}} for coding, null for MCQ>
@@ -48,7 +52,7 @@ Difficulty: {difficulty}
 Return a JSON array of objects. Each object must have:
 - "type": "coding"
 - "difficulty": "{difficulty}"
-- "prompt": <question text>
+- "prompt": <question text — do not include numbering like (Question 1)>
 - "options": null
 - "correct_answer": <simple Python reference solution>
 - "test_cases": []
@@ -67,7 +71,7 @@ Produce only non-coding multiple-choice questions (MCQ) with exactly 4 options. 
 For each question return an object with these fields only:
 - "type": "aptitude"
 - "difficulty": "{difficulty}"
-- "prompt": <question text>
+- "prompt": <question text — do not include numbering like (Question 1)>
 - "options": <array of 4 strings>  # four plausible answer choices
 - "correct_answer": <index 0-3>   # index into options array
 - "points": <integer 5-25>
@@ -166,67 +170,6 @@ def _normalize_generated_question(item: dict, requested_type: str, difficulty: s
     return item
 
 
-def _fallback_question(question_type: str, difficulty: str, index: int) -> dict:
-    n = index + 1
-    if question_type == "aptitude":
-        return {
-            "type": "aptitude",
-            "difficulty": difficulty,
-            "prompt": f"A train covers 60 km in 1.5 hours. What is its average speed? (Question {n})",
-            "options": ["40 km/h", "45 km/h", "60 km/h", "90 km/h"],
-            "correct_answer": 0,
-            "test_cases": None,
-            "points": 10,
-        }
-    if question_type == "mcq":
-        return {
-            "type": "mcq",
-            "difficulty": difficulty,
-            "prompt": f"Which Python data structure stores key-value pairs? (Question {n})",
-            "options": ["List", "Tuple", "Dictionary", "Set"],
-            "correct_answer": 2,
-            "test_cases": None,
-            "points": 10,
-        }
-    if question_type == "sql":
-        return {
-            "type": "sql",
-            "difficulty": difficulty,
-            "prompt": (
-                f"Given a table employees(id INT, name VARCHAR(100), department VARCHAR(100), "
-                f"salary INT), write a SQL query to list employee names in descending salary order. "
-                f"(Question {n})"
-            ),
-            "options": None,
-            "correct_answer": "SELECT name FROM employees ORDER BY salary DESC;",
-            "test_cases": [],
-            "points": 10,
-        }
-    return {
-        "type": "coding",
-        "difficulty": difficulty,
-        "prompt": (
-            f"Write a Python function sum_numbers(numbers: list[int]) -> int that returns "
-            f"the sum of all integers in the list. (Question {n})"
-        ),
-        "options": None,
-        "correct_answer": "def sum_numbers(numbers: list[int]) -> int:\n    return sum(numbers)",
-        "test_cases": [],
-        "points": 10,
-    }
-
-
-def _ensure_question_count(data: list[dict], question_type: str, difficulty: str, count: int) -> list[dict]:
-    requested = max(0, int(count or 0))
-    normalized = [
-        _normalize_generated_question(item, question_type, difficulty)
-        for item in data
-        if isinstance(item, dict)
-    ]
-    normalized = [item for item in normalized if item.get("type") == question_type]
-    while len(normalized) < requested:
-        normalized.append(_fallback_question(question_type, difficulty, len(normalized)))
-    return normalized[:requested]
 
 
 def generate_questions(
@@ -275,8 +218,10 @@ def generate_questions(
         prompt = "\n\n".join(parts) + "\n\n" + prompt
     try:
         client = _client()
+        logger.info("AI_SERVICE: Calling OpenAI for type=%s count=%d (elapsed=%.2fs)", question_type, count, _time.perf_counter() - start)
+        _api_start = _time.perf_counter()
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model=settings.openai_model,
             messages=[
                 {"role": "system", "content": QUESTION_GEN_SYSTEM},
                 {"role": "user", "content": prompt},
@@ -285,6 +230,8 @@ def generate_questions(
             max_tokens=3000,
             response_format={"type": "json_object"},
         )
+        _api_elapsed = _time.perf_counter() - _api_start
+        logger.info("AI_SERVICE: OpenAI response received after %.2fs", _api_elapsed)
         raw = response.choices[0].message.content
         data = json.loads(raw)
         # GPT-4o with json_object may wrap in a key
@@ -301,6 +248,13 @@ def generate_questions(
         if not isinstance(data, list):
             data = []
 
+        # Post-process: strip any numbering like (Question 1) from prompts
+        if isinstance(data, list):
+            for item in data:
+                prompt = item.get("prompt", "")
+                prompt = re.sub(r'\s*\(Question\s*\d+\)', '', prompt).strip()
+                item["prompt"] = prompt
+
         # Post-process: ensure aptitude items always have 4 options (some models may return short-answer by mistake)
         if question_type == "aptitude" and isinstance(data, list):
             fixed = []
@@ -308,23 +262,43 @@ def generate_questions(
                 try:
                     opts = item.get("options")
                     ca = item.get("correct_answer")
+
+                    # Normalize correct_answer to int if it's a string digit
+                    ca_int = None
+                    if isinstance(ca, int):
+                        ca_int = ca
+                    elif isinstance(ca, str):
+                        try:
+                            ca_int = int(ca)
+                        except (ValueError, TypeError):
+                            pass
+
                     # valid if options is list of 4 and correct_answer is 0-3
-                    if isinstance(opts, list) and len(opts) == 4 and isinstance(ca, int) and 0 <= ca <= 3:
+                    if isinstance(opts, list) and len(opts) == 4 and ca_int is not None and 0 <= ca_int <= 3:
+                        item["correct_answer"] = ca_int
                         fixed.append(item)
                         continue
-                    # otherwise build a simple placeholder options array using the provided correct answer
+
+                    # otherwise try to preserve original options and just fix the index
+                    if isinstance(opts, list) and len(opts) >= 2:
+                        if ca_int is not None and 0 <= ca_int < len(opts):
+                            item["correct_answer"] = ca_int
+                            # ensure exactly 4 options
+                            while len(opts) < 4:
+                                opts.append(f"Option {len(opts) + 1}")
+                            item["options"] = opts[:4]
+                            fixed.append(item)
+                            continue
+
+                    # last resort: build placeholders
                     correct_text = None
-                    if isinstance(ca, int) and isinstance(opts, list) and opts:
-                        # if ca is index but options incomplete, try to pad
-                        correct_text = opts[ca] if 0 <= ca < len(opts) else None
+                    if ca_int is not None and isinstance(opts, list) and opts:
+                        correct_text = opts[ca_int] if 0 <= ca_int < len(opts) else None
                     if correct_text is None and isinstance(ca, str):
                         correct_text = ca
-
                     if not correct_text:
-                        # fallback: use the prompt as basis
                         correct_text = "Answer"
 
-                    # simple deterministic distractors
                     distractors = [f"{correct_text} (not A)", f"{correct_text} (not B)", f"{correct_text} (not C)"]
                     new_opts = [correct_text] + distractors
                     item["options"] = new_opts[:4]
@@ -334,12 +308,101 @@ def generate_questions(
                     fixed.append(item)
             data = fixed
 
-        data = _ensure_question_count(data, question_type, difficulty, count)
+        normalized = [
+            _normalize_generated_question(item, question_type, difficulty)
+            for item in data
+            if isinstance(item, dict)
+        ]
+        normalized = [item for item in normalized if item.get("type") == question_type]
 
-        return data if isinstance(data, list) else []
+        return normalized if isinstance(normalized, list) else []
     except Exception as e:
-        logger.exception("Question generation failed: %s", e)
-        return _ensure_question_count([], question_type, difficulty, count)
+        logger.error("Question generation failed for type=%s: %s", question_type, e)
+        raise
+
+
+# ── Answer Verification ───────────────────────────────────────────────────────
+
+VERIFY_SYSTEM = """You are a precise answer verifier. Check each question's correct answer.
+If the answer is wrong, provide the correct index. If correct, confirm it.
+Respond ONLY with a JSON object — no markdown, no extra text."""
+
+VERIFY_TEMPLATE = """Verify the correct answers for these multiple-choice questions.
+For each question, solve the problem step by step, then check if the stored correct_answer index matches.
+
+Questions:
+{questions}
+
+Return JSON:
+{{
+  "verified": true/false,
+  "results": [
+    {{
+      "index": <question index>,
+      "stored_correct_index": <int>,
+      "verified_correct_index": <int>,
+      "is_correct": true/false,
+      "explanation": "<brief step-by-step solution>"
+    }}
+  ]
+}}"""
+
+
+def _parse_questions_for_verification(questions: list[dict]) -> str:
+    lines = []
+    for i, q in enumerate(questions):
+        opts = q.get("options", [])
+        opt_lines = "\n".join(f"  {j}. {o}" for j, o in enumerate(opts))
+        lines.append(
+            f"Question {i}: {q.get('prompt', '')}\n"
+            f"Options:\n{opt_lines}\n"
+            f"Stored correct_answer index: {q.get('correct_answer', 'N/A')}"
+        )
+    return "\n\n".join(lines)
+
+
+def verify_answers(questions: list[dict]) -> list[dict]:
+    """Verify MCQ/aptitude answers using the configured OpenAI model."""
+    mcq_like = [q for q in questions if q.get("type") in ("mcq", "aptitude")]
+    if not mcq_like:
+        return questions
+
+    indices = {id(q): i for i, q in enumerate(questions) if q.get("type") in ("mcq", "aptitude")}
+    question_text = _parse_questions_for_verification(mcq_like)
+
+    try:
+        client = _client()
+        response = client.chat.completions.create(
+            model=settings.openai_model,
+            messages=[
+                {"role": "system", "content": VERIFY_SYSTEM},
+                {"role": "user", "content": VERIFY_TEMPLATE.format(questions=question_text)},
+            ],
+            temperature=0.1,
+            max_tokens=2000,
+            response_format={"type": "json_object"},
+        )
+        raw = response.choices[0].message.content
+        result = json.loads(raw)
+        results = result.get("results", [])
+        for r in results:
+            idx = r.get("index")
+            is_correct = r.get("is_correct", True)
+            verified_idx = r.get("verified_correct_index")
+            if not is_correct and verified_idx is not None and 0 <= verified_idx <= 3:
+                logger.warning(
+                    "Answer verification corrected question index=%d: stored=%s → verified=%s. Explanation: %s",
+                    idx, r.get("stored_correct_index"), verified_idx, r.get("explanation", ""),
+                )
+                for orig_q in mcq_like:
+                    if indices.get(id(orig_q)) == idx:
+                        orig_q["correct_answer"] = verified_idx
+                        orig_q["_answer_verified"] = True
+                        break
+    except Exception as e:
+        logger.error("Answer verification failed: %s", e)
+
+    return questions
 
 
 # ── Candidate Evaluation ─────────────────────────────────────────────────────
@@ -369,7 +432,6 @@ Provide scores (0–100) and brief insights. Return JSON:
   "mcq_score": <0-100 float>,
   "behavioral_score": <0-100 float>,
   "composite_score": <0-100 float>,
-  "recommendation": "strong_hire" | "hire" | "borderline" | "no_hire",
   "strengths": ["...", "..."],
   "improvements": ["...", "..."],
   "code_feedback": [{{"question": "...", "feedback": "...", "score": 0-100}}],
@@ -386,7 +448,7 @@ def evaluate_candidate(
     proctoring_data: Optional[dict] = None,
 ) -> dict:
     """
-    Call GPT-4o to evaluate a candidate's full submission.
+    Call the configured OpenAI model to evaluate a candidate's full submission.
     Returns structured evaluation dict.
     """
     code_block = "\n\n".join(
@@ -415,7 +477,7 @@ def evaluate_candidate(
     try:
         client = _client()
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model=settings.openai_model,
             messages=[
                 {"role": "system", "content": EVAL_SYSTEM},
                 {"role": "user", "content": prompt},
@@ -425,10 +487,46 @@ def evaluate_candidate(
             response_format={"type": "json_object"},
         )
         raw = response.choices[0].message.content
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            logger.error("AI returned malformed JSON: %s", raw[:500])
+            return {
+                "technical_score": 0,
+                "code_quality_score": 0,
+                "mcq_score": 0,
+                "behavioral_score": 0,
+                "composite_score": 0,
+                "result": "FAIL",
+                "strengths": [],
+                "improvements": [],
+                "code_feedback": [],
+                "risk_flags": ["AI evaluation failed to parse response"],
+                "summary": "Evaluation could not be completed due to a system error.",
+            }
     except Exception as e:
         logger.error("Evaluation failed: %s", e)
-        raise
+        mcq_count = len([m for m in mcq_answers if m.get("is_correct")])
+        mcq_total = len(mcq_answers)
+        mcq_pct = (mcq_count / mcq_total * 100) if mcq_total else 0
+        code_passed = sum(s.get("passed_cases", 0) for s in code_submissions)
+        code_total = sum(s.get("total_cases", 0) for s in code_submissions)
+        code_pct = (code_passed / code_total * 100) if code_total else 0
+        composite = round((mcq_pct * 0.4 + code_pct * 0.6), 1)
+        return {
+            "technical_score": round(code_pct, 1),
+            "code_quality_score": round(code_pct, 1),
+            "mcq_score": round(mcq_pct, 1),
+            "behavioral_score": 50.0,
+            "composite_score": composite,
+            "result": "FAIL",
+            "strengths": [],
+            "improvements": [],
+            "code_feedback": [],
+            "risk_flags": ["AI evaluation unavailable; scored based on test case pass rate"],
+            "summary": f"Scored {composite}/100 using test case pass rate (AI unavailable). "
+                       f"Code: {code_passed}/{code_total} passed, MCQ: {mcq_count}/{mcq_total} correct.",
+        }
 
 
 # ── Adaptive Difficulty ───────────────────────────────────────────────────────

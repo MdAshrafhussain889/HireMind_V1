@@ -103,10 +103,11 @@ def _submit_case(
     language_id: int,
     stdin: str,
 ) -> dict:
+    import time
     url = f"{settings.judge0_api_url.rstrip('/')}/submissions"
     response = client.post(
         url,
-        params={"base64_encoded": "false", "wait": "true"},
+        params={"base64_encoded": "false"},
         json={
             "source_code": code,
             "language_id": language_id,
@@ -116,7 +117,26 @@ def _submit_case(
         },
     )
     response.raise_for_status()
-    return response.json()
+    token = response.json().get("token")
+    if not token:
+        return response.json()
+
+    # Poll for result (wait=true is unreliable in some Judge0 setups)
+    max_polls = 60
+    for _ in range(max_polls):
+        poll = client.get(
+            f"{url}/{token}",
+            params={"base64_encoded": "false"},
+        )
+        poll.raise_for_status()
+        data = poll.json()
+        status = data.get("status") or {}
+        status_id = status.get("id")
+        if status_id and status_id >= 3:
+            return data
+        time.sleep(1)
+
+    raise RuntimeError(f"Judge0 submission {token} did not complete within {max_polls}s")
 
 
 def _python_function_name(code: str) -> str | None:
@@ -124,29 +144,7 @@ def _python_function_name(code: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _python_fastapi_shim(code: str) -> str:
-    if not re.search(r"^\s*(from\s+fastapi\s+import|import\s+fastapi)\b", code, re.MULTILINE):
-        return ""
 
-    return (
-        "import sys as __hm_sys, types as __hm_types\n"
-        "if 'fastapi' not in __hm_sys.modules:\n"
-        "    __hm_fastapi = __hm_types.ModuleType('fastapi')\n"
-        "    class HTTPException(Exception):\n"
-        "        def __init__(self, status_code=None, detail=None):\n"
-        "            self.status_code = status_code\n"
-        "            self.detail = detail\n"
-        "            super().__init__(detail)\n"
-        "    class FastAPI:\n"
-        "        def get(self, *args, **kwargs):\n"
-        "            def __hm_decorator(fn):\n"
-        "                return fn\n"
-        "            return __hm_decorator\n"
-        "        post = put = patch = delete = get\n"
-        "    __hm_fastapi.FastAPI = FastAPI\n"
-        "    __hm_fastapi.HTTPException = HTTPException\n"
-        "    __hm_sys.modules['fastapi'] = __hm_fastapi\n\n"
-    )
 
 
 def _python_expected_value_literal(expected_output: str | None) -> str:
@@ -172,6 +170,9 @@ def _python_external_api_shim(code: str, expected_output: str | None = None) -> 
 
 
 def _python_args_from_input(raw_input: str) -> str:
+    raw_stripped = raw_input.strip()
+    if not raw_stripped:
+        return "__hm_args = ()\n"
     assignments = re.findall(r"\b([A-Za-z_]\w*)\s*=", raw_input)
     if assignments:
         unique_names = list(dict.fromkeys(assignments))
@@ -196,17 +197,24 @@ def _python_args_from_input(raw_input: str) -> str:
 
 
 def _python_prelude(code: str, expected_output: str | None = None) -> str:
-    return _python_fastapi_shim(code) + _python_external_api_shim(code, expected_output)
+    return _python_external_api_shim(code, expected_output)
 
 
 def _wrap_python_function_submission(code: str, raw_input: str, expected_output: str | None = None) -> str:
     function_name = _python_function_name(code)
+    has_future = "from __future__" in code
+    future_import = "from __future__ import annotations\n" if not has_future else ""
+
     if not function_name:
-        return f"{_python_prelude(code, expected_output)}{code}"
+        return f"{future_import}{_python_prelude(code, expected_output)}{code}"
+
+    raw_stripped = raw_input.strip()
+    if not raw_stripped and expected_output is None:
+        return f"{future_import}{_python_prelude(code, expected_output)}{code}"
 
     args_setup = "".join(f"    {line}\n" for line in _python_args_from_input(raw_input).splitlines())
     return (
-        _python_prelude(code, expected_output) +
+        f"{future_import}{_python_prelude(code, expected_output)}" +
         f"{code.rstrip()}\n\n"
         "try:\n"
         f"{args_setup}"
@@ -423,7 +431,10 @@ def _execute_case(
     # Always submit the (possibly wrapped) case to Judge0. Local in-process
     # execution has been disabled to avoid unsafe `exec`/subprocess usage.
     case_code = _case_code(code, language_key, stdin, expected_output)
-    return _submit_case(client, case_code, language_id, stdin)
+    # For SQL, table data is already baked into `case_code` by `_sql_case_code`;
+    # passing raw stdin would cause duplicates. Send empty stdin instead.
+    sql_stdin = "" if language_key == "sql" else stdin
+    return _submit_case(client, case_code, language_id, sql_stdin)
 
 
 def run_against_test_cases(
@@ -452,7 +463,7 @@ def run_against_test_cases(
     logger.info("Judge0 execution started: language=%s cases=%s", language_key, len(test_cases))
 
     try:
-        with httpx.Client(headers=_headers(), timeout=60.0) as client:
+        with httpx.Client(headers=_headers(), timeout=120.0) as client:
             if not test_cases:
                 if language_key == "sql":
                     return {

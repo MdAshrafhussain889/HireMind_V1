@@ -3,8 +3,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user
+from typing import List
 from app.models.user import Question, CodeSubmission, AssessmentAttempt
-from app.schemas.schemas import CodeSubmitRequest, CodeSubmitResponse
+from app.schemas.schemas import CodeSubmitRequest, CodeSubmitResponse, CodeSubmissionOut
 from app.services import judge0_service
 
 router = APIRouter(prefix="/api/code", tags=["Code Execution"])
@@ -32,7 +33,7 @@ def submit_code(
     if not question:
         raise HTTPException(status_code=404, detail="Question not found for this attempt")
 
-    test_cases = []
+    test_cases = question.test_cases or []
 
     try:
         result = judge0_service.run_against_test_cases(
@@ -77,3 +78,34 @@ def supported_languages():
     return {
         "languages": list(judge0_service.LANGUAGE_IDS.keys()),
     }
+
+
+@router.get("/submissions/{attempt_id}/{question_id}", response_model=List[CodeSubmissionOut])
+def get_question_submissions(
+    attempt_id: UUID,
+    question_id: UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    attempt = db.query(AssessmentAttempt).filter(
+        AssessmentAttempt.id == attempt_id,
+    ).first()
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+    if current_user.role == "candidate" and attempt.candidate_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    question = db.query(Question).filter(Question.id == question_id).first()
+    if not question:
+        raise HTTPException(status_code=404, detail="Question not found")
+
+    submissions = (
+        db.query(CodeSubmission)
+        .filter(
+            CodeSubmission.attempt_id == attempt_id,
+            CodeSubmission.question_id == question_id,
+        )
+        .order_by(CodeSubmission.submitted_at.desc())
+        .all()
+    )
+    return submissions

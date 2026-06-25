@@ -8,26 +8,35 @@ import { useAuthStore } from "@/store/auth";
 export default function JoinAssessmentPage() {
   const { assessmentId } = useParams<{ assessmentId: string }>();
   const router = useRouter();
-  const token = useAuthStore((s) => s.accessToken)!;
+  const role = useAuthStore((s) => s.role);
+  const token = useAuthStore((s) => s.accessToken);
+  const hydrated = useAuthStore((s) => s.hydrated);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    if (!hydrated) return;
+
+    if (!token) {
+      router.replace(`/login?redirect=${encodeURIComponent(`/candidate/join/${assessmentId}`)}`);
+      return;
+    }
+
     async function start() {
       try {
-        const result = await api.startAttempt(token, assessmentId);
+        const result = await api.startAttempt(token!, assessmentId);
         router.replace(
           `/candidate/attempt/${result.attempt_id}?assessmentId=${assessmentId}`,
         );
       } catch (err) {
-        setError(
+        const msg =
           err instanceof ApiError
             ? err.message
-            : "Could not start assessment. Is it active?",
-        );
+            : "Could not start assessment. Is it active?";
+        setError(msg);
       }
     }
     start();
-  }, [token, assessmentId, router]);
+  }, [hydrated, token, assessmentId, router]);
 
   if (error) {
     return (

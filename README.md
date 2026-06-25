@@ -1,107 +1,244 @@
-# SmartSkale Assessment
+# HireMind AI — Intelligent Assessment Platform
 
-SmartSkale Assessment is a full-stack online assessment platform for recruiters and candidates. Recruiters can create AI-generated assessments, publish them, review attempts, run code submissions, monitor proctoring signals, and view AI-based evaluation reports.
-
-## Features
-
-- Recruiter and candidate authentication
-- Assessment creation with templates
-- AI-generated MCQ, coding, SQL, and aptitude questions
-- Candidate attempt flow with timer
-- Code execution support through Judge0
-- Proctoring options and event tracking
-- AI evaluation with score and hiring recommendation
-- Recruiter dashboard for recent attempts and reports
+A full-stack technical assessment platform for recruiters and candidates with AI-powered question generation, sandboxed code execution, live proctoring, and automated evaluation.
 
 ## Tech Stack
 
-- Frontend: Next.js, React, TypeScript, Tailwind CSS
-- Backend: FastAPI, SQLAlchemy, Alembic
-- Database: PostgreSQL
-- Cache/Queue: Redis
-- AI: OpenAI API
-- Code Runner: Judge0
+| Layer | Technology |
+|-------|-----------|
+| Frontend | **Next.js 14** (App Router) + **React 18** + **TypeScript** + **Tailwind CSS** (dark theme) |
+| Backend | **FastAPI** (Python) + **SQLAlchemy 2.0** ORM + **Alembic** migrations |
+| Database | **PostgreSQL** |
+| Cache/Queue | **Redis** |
+| AI | **OpenAI GPT-4o mini** (question generation, evaluation, adaptive difficulty) |
+| Code Runner | **Judge0 CE** (self-hosted via Docker, isolated sandbox) |
+| Auth | **JWT** (access + refresh tokens) + **Google OAuth** |
+| PDF | **ReportLab** |
 
 ## Project Structure
 
-```text
+```
 SmartSkale/
-  hiremind_frontend/   Next.js frontend app
-  hiremind_backend/    FastAPI backend app
+├── hiremind_backend/          # FastAPI service
+│   ├── app/
+│   │   ├── main.py            # Entry point, CORS, routers, health check
+│   │   ├── core/
+│   │   │   ├── config.py      # Pydantic settings (env-based config)
+│   │   │   ├── database.py    # SQLAlchemy engine + session
+│   │   │   ├── security.py    # JWT, password hashing, auth dependencies
+│   │   │   └── email.py       # SMTP email sender
+│   │   ├── models/user.py     # 7 ORM models
+│   │   ├── schemas/schemas.py # Pydantic request/response schemas
+│   │   ├── api/routes/
+│   │   │   ├── auth.py        # Register, login, OAuth, password reset
+│   │   │   ├── assessments.py # Assessment CRUD, questions, duplicate
+│   │   │   ├── ai.py          # AI question generation & evaluation
+│   │   │   ├── code.py        # Judge0 code submission & execution
+│   │   │   ├── attempts.py    # Start/submit attempts, answer submission
+│   │   │   ├── proctoring.py  # Proctoring event logging & summaries
+│   │   │   ├── reports.py     # Candidate reports (JSON + PDF)
+│   │   │   ├── websocket.py   # Live proctoring WebSocket stream
+│   │   │   └── admin.py       # Admin operations, recruiter approval
+│   │   └── services/
+│   │       ├── ai_service.py       # OpenAI integration (541 lines)
+│   │       └── judge0_service.py   # Judge0 code execution client (586 lines)
+│   ├── alembic/versions/     # 8 migration scripts
+│   ├── Dockerfile
+│   ├── docker-compose.yml     # PostgreSQL + Redis + API
+│   ├── docker-compose.judge0.yml  # Self-hosted Judge0 CE
+│   └── requirements.txt
+├── hiremind_frontend/          # Next.js app
+│   ├── src/
+│   │   ├── app/               # Routes (App Router)
+│   │   │   ├── page.tsx               # Landing page
+│   │   │   ├── login/page.tsx         # Login
+│   │   │   ├── register/page.tsx      # Registration
+│   │   │   ├── auth/callback/         # OAuth callback
+│   │   │   ├── recruiter/             # Dashboard, assessments, proctor
+│   │   │   ├── candidate/             # Dashboard, attempt, analytics
+│   │   │   └── admin/                 # System admin panel
+│   │   ├── components/        # RouteGuard, CodeEditor, Navbar, StatusBadge
+│   │   ├── hooks/useProctoring.ts # Camera, face detection, devtools blocking
+│   │   ├── lib/api.ts         # Typed API client (431 lines)
+│   │   ├── store/auth.ts      # Zustand auth state
+│   │   └── types/index.ts     # Shared TypeScript interfaces
+│   ├── tailwind.config.ts
+│   └── package.json
+└── README.md
 ```
 
-## Backend Setup
+## Features
 
-```bash
+### Authentication
+- JWT access + refresh token rotation
+- Google OAuth (backend + frontend callback)
+- Password reset flow (email-based)
+- Role-based access: `candidate`, `recruiter`, `admin`
+- Recruiter approval workflow (admin must approve)
+- Rate-limited login (5 attempts / 5 min)
+
+### Assessment Management (Recruiter)
+- Create assessments with title, role, question types, duration
+- 7 built-in role templates (Backend, Frontend, Full Stack, Data Analyst/Scientist, DevOps, GenAI)
+- AI question generation (MCQ, coding, SQL, aptitude) with per-type counts + difficulty
+- Question review screen with edit/delete/regenerate before saving
+- Manual question addition
+- Publish/archive lifecycle, date windows, pass scores, section cutoffs
+- Deep duplicate assessment
+- Candidate join link sharing
+
+### Candidate Experience
+- Join assessment by UUID
+- Timer-based attempt with auto-submit on expiry
+- MCQ/aptitude answer selection with auto-save
+- Monaco code editor for coding/SQL questions
+- Code submission to Judge0 with result feedback
+- Previous submission history per question
+- Question navigation sidebar with answered/flagged indicators
+- Flag/unflag questions for review
+- Candidate analytics dashboard (scores, attempt history)
+
+### AI Question Generation (`/api/ai/generate-questions`)
+- Parallelized generation across question types via `ThreadPoolExecutor`
+- Type-specific prompts (general, coding, aptitude)
+- Post-processing: type normalization, prompt cleanup, aptitude option fixing
+- Answer verification (GPT-4o re-checks MCQ correctness)
+- Fallback to deterministic scoring if AI fails
+
+### Code Execution (`/api/code/submit`)
+- Sandboxed via Judge0 CE (local Docker or remote API)
+- Supported languages: Python, Java, C++, C, JavaScript, SQL
+- Python function wrapping with numpy/pandas support
+- SQL table creation + data injection
+- Flexible output comparison (literal, numeric tolerance, structure)
+- Test case passthrough with detailed failure reporting
+
+### Proctoring
+- **Client-side**: Camera access, face detection (`FaceDetector` API), audio monitoring, tab switch detection, fullscreen enforcement, devtools blocking (keyboard + size detection), copy/paste prevention
+- **Server-side**: 9 event types with severity weights, time-decayed risk scoring, base64 snapshot storage
+- **WebSocket**: Real-time event broadcasting, event replay on reconnect, heartbeat (30s)
+- **Recruiter view**: Live proctoring feed with event timeline and snapshots
+
+### AI Evaluation (`/api/ai/evaluate`)
+- GPT-4o structured evaluation (technical score, code quality, behavioral, composite)
+- Strengths, improvements, code feedback, risk flags, summary
+- Deterministic override: point-based scoring replaces AI composite
+- Section cutoff enforcement for per-type pass thresholds
+- Auto-triggered on attempt submit
+
+### Reports
+- JSON report with scores, evaluation, proctoring summary
+- PDF download via ReportLab with score table + AI evaluation
+
+### Admin Panel
+- System-wide stats (users, assessments, attempts)
+- Pending recruiter approval/rejection
+- User management (list, toggle active status)
+
+## Database Models (7 tables)
+
+| Model | Table | Purpose |
+|-------|-------|---------|
+| `User` | `users` | Auth, roles, recruiter approval, password reset |
+| `RefreshToken` | `refresh_tokens` | JWT refresh token storage for rotation |
+| `Assessment` | `assessments` | Assessment config, dates, scoring rules |
+| `Question` | `questions` | MCQ/coding/SQL/aptitude questions with test cases |
+| `AssessmentAttempt` | `assessment_attempts` | Candidate attempt tracking, scores, evaluation |
+| `CandidateAnswer` | `candidate_answers` | MCQ/aptitude answers per question |
+| `CodeSubmission` | `code_submissions` | Code execution records per attempt |
+| `ProctorEvent` | `proctor_events` | Proctoring violation events with snapshots |
+
+## API Overview
+
+| Prefix | Module | Key Endpoints |
+|--------|--------|--------------|
+| `/api/auth` | Auth | Register, login, refresh, logout, me, forgot/reset password, Google OAuth |
+| `/api/assessments` | Assessments | Create, list, get, update status, delete, duplicate, question CRUD, batch save |
+| `/api/ai` | AI | Generate questions, evaluate attempt, adaptive difficulty |
+| `/api/code` | Code Execution | Submit code, list languages, get submissions |
+| `/api/attempts` | Attempts | Start, submit, save answers, my/recruiter attempts, get detail |
+| `/api/proctor` | Proctoring | Log event, get session summary |
+| `/api/reports` | Reports | Get candidate report (JSON/PDF) |
+| `/ws/proctor/{session_id}` | WebSocket | Live proctoring stream |
+| `/api/admin` | Admin | System stats, recruiter approval, user management |
+
+## Setup
+
+### Backend
+
+```powershell
 cd hiremind_backend
 python -m venv venv
-venv\Scripts\activate
+.\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-copy .env.example .env
 ```
 
-Update `.env` with your database, OpenAI, JWT, and Judge0 settings.
+Create `.env` (use `.env.example` as template):
 
-Run migrations:
+```env
+DATABASE_URL=postgresql://hiremind:password@localhost:5432/hiremind
+JWT_SECRET=your-secret-key-min-32-chars
+OPENAI_API_KEY=sk-...
+JUDGE0_API_URL=http://127.0.0.1:2358
+```
 
-```bash
+Run migrations and start:
+
+```powershell
 alembic upgrade head
+uvicorn app.main:app --reload --port 8000
 ```
 
-Start backend:
+### Frontend
 
-```bash
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
-```
-
-## Frontend Setup
-
-```bash
+```powershell
 cd hiremind_frontend
 npm install
 npm run dev
 ```
 
-Frontend runs at:
+### Docker (optional)
 
-```text
-http://localhost:3000
+```powershell
+# Start database + API
+docker compose up -d
+
+# Start Judge0 code sandbox
+docker compose -f docker-compose.judge0.yml up -d
 ```
 
-Backend runs at:
+## Known Issues
 
-```text
-http://127.0.0.1:8000
+- `.gitignore` appears as binary (may need recreation)
+- Duplicate git repos in backend (`hiremind_backend/.git/` and `hiremind_backend/.git_backup/`)
+- CORS is fully permissive (`*`) — tighten for production
+- Dev-token auth bypass (`"dev-token"`) skips real auth in development
+- Rate limiting is in-memory only (lost on restart)
+- No test suite exists
+- Proctoring snapshots stored locally on filesystem (S3 not wired despite AWS config)
+- Celery installed but no background tasks defined (AI evaluation runs synchronously)
+- Redis configured but not actively used for caching
+
+## Environment Variables
+
+| Variable | Default | Required |
+|----------|---------|----------|
+| `DATABASE_URL` | `postgresql://hiremind:password@localhost:5432/hiremind` | Yes |
+| `JWT_SECRET` | `change-me-in-production` | Yes |
+| `OPENAI_API_KEY` | `""` | Yes (for AI features) |
+| `OPENAI_MODEL` | `gpt-4o-mini` | No |
+| `JUDGE0_API_URL` | `http://127.0.0.1:2358` | Yes (for code execution) |
+| `JUDGE0_API_KEY` | `""` | For RapidAPI |
+| `REDIS_URL` | `redis://localhost:6379/0` | No |
+| `GOOGLE_CLIENT_ID` | `""` | For Google OAuth |
+| `GOOGLE_CLIENT_SECRET` | `""` | For Google OAuth |
+| `SMTP_HOST` | `""` | For password reset emails |
+| `ENVIRONMENT` | `development` | `development` or `production` |
+| `FRONTEND_URL` | `http://localhost:3000` | For OAuth redirects |
+| `BACKEND_URL` | `http://127.0.0.1:8000` | For OAuth redirects |
+
+## GitHub Repository
+
 ```
-
-## Push To GitHub
-
-Repository URL:
-
-```text
-https://github.com/MdAshrafhussain889/smartskale_assessment.git
-```
-
-Use these commands from the project root:
-
-```bash
-git init
-git add .
-git commit -m "Initial SmartSkale assessment project"
-git branch -M main
 git remote add origin https://github.com/MdAshrafhussain889/smartskale_assessment.git
-git push -u origin main
 ```
-
-If `origin` already exists:
-
-```bash
-git remote set-url origin https://github.com/MdAshrafhussain889/smartskale_assessment.git
-git push -u origin main
-```
-
-## Notes
-
-- Do not commit `.env` files.
-- Make sure PostgreSQL, Redis, and Judge0 are running before testing backend features.
-- Use strong secrets in production.

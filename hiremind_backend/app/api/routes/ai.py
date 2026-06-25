@@ -5,25 +5,11 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user, require_role
 from app.models.user import Assessment, AssessmentAttempt, CandidateAnswer, CodeSubmission, Question
-from app.schemas.schemas import GenerateQuestionsRequest, EvaluateRequest
+from app.schemas.schemas import AdaptiveDifficultyRequest, GenerateQuestionsRequest, EvaluateRequest
 from app.services import ai_service
 
 router = APIRouter(prefix="/api/ai", tags=["AI"])
 logger = logging.getLogger(__name__)
-
-
-def recommendation_from_score(score: float | int | None) -> str:
-    try:
-        value = float(score or 0)
-    except Exception:
-        value = 0.0
-    if value >= 85:
-        return "strong_hire"
-    if value >= 70:
-        return "hire"
-    if value >= 50:
-        return "borderline"
-    return "no_hire"
 
 
 @router.post("/generate-questions")
@@ -36,6 +22,10 @@ def generate_questions(
     """
     Generate questions via GPT-4o and optionally save them to an assessment.
     """
+    import time as _time
+    _route_start = _time.perf_counter()
+    logger.info("=== GENERATE QUESTIONS ENTERED ===")
+    logger.info("assessment_id=%s types=%s counts=%s", assessment_id, payload.types, payload.counts)
     all_questions = []
     # Parallelize generation across requested question types to reduce wall-clock latency.
     # Use per-type counts if provided in `payload.counts`, otherwise fallback to `payload.count`.
@@ -53,7 +43,10 @@ def generate_questions(
             counts_map[k] = min(iv, 200)  # cap per-type to sane maximum
 
     max_workers = min(4, max(1, len(payload.types)))
+    logger.info("Creating ThreadPoolExecutor with max_workers=%d", max_workers)
     fut_map: dict = {}
+    errors: list[str] = []
+    difficulties = getattr(payload, "difficulties", None) or {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
         for q_type in payload.types:
             per_type_count = counts_map.get(q_type, int(getattr(payload, "count", 1)))
@@ -62,11 +55,14 @@ def generate_questions(
             except Exception:
                 per_type_count = 1
             per_type_count = max(0, min(per_type_count, 200))
+            per_type_difficulty = difficulties.get(q_type, payload.difficulty)
+            _submit_time = _time.perf_counter()
+            logger.info("Submitting generate_questions task for type=%s count=%d difficulty=%s (took %.2fs since route start)", q_type, per_type_count, per_type_difficulty, _submit_time - _route_start)
             fut = ex.submit(
                 ai_service.generate_questions,
                 payload.role,
                 payload.skills,
-                payload.difficulty,
+                per_type_difficulty,
                 q_type,
                 per_type_count,
                 payload.job_description,
@@ -74,24 +70,61 @@ def generate_questions(
             )
             fut_map[fut] = q_type
 
-        for fut in concurrent.futures.as_completed(list(fut_map.keys())):
+        logger.info("All %d tasks submitted. Waiting for completion...", len(fut_map))
+        _wait_start = _time.perf_counter()
+        done, not_done = concurrent.futures.wait(
+            list(fut_map.keys()), timeout=120,
+        )
+        _wait_elapsed = _time.perf_counter() - _wait_start
+        logger.info("wait() returned after %.2fs: %d done, %d not_done", _wait_elapsed, len(done), len(not_done))
+        for fut in not_done:
+            q_type = fut_map.get(fut, "unknown")
+            logger.error("AI generation task timed out for type=%s", q_type)
+            errors.append(f"{q_type}: timed out after 120s")
+            fut.cancel()
+
+        for fut in done:
             q_type = fut_map.get(fut)
             try:
+                _result_start = _time.perf_counter()
                 questions = fut.result()
+                _result_elapsed = _time.perf_counter() - _result_start
+                logger.info("fut.result() for type=%s returned %d questions after %.2fs", q_type, len(questions or []), _result_elapsed)
                 # Ensure each returned question has the expected type (fallback to q_type)
-                for q in questions:
+                for q in (questions or []):
                     if not q.get("type") or q.get("type") != q_type:
                         q["type"] = q_type
-                all_questions.extend(questions)
+                all_questions.extend(questions or [])
             except Exception as e:
-                logger.exception("AI generation task failed for type=%s: %s", q_type, e)
-                raise HTTPException(status_code=502, detail=f"AI generation failed: {str(e)}")
+                msg = f"{q_type}: {str(e)}"
+                logger.error("AI generation task failed for type=%s: %s", q_type, e)
+                errors.append(msg)
+
+    _post_threadpool = _time.perf_counter()
+    logger.info("ThreadPoolExecutor block completed after %.2fs. errors=%d all_questions=%d", _post_threadpool - _route_start, len(errors), len(all_questions))
+
+    # Verify generated MCQ/aptitude answers for correctness
+    if all_questions:
+        try:
+            all_questions = ai_service.verify_answers(all_questions)
+        except Exception as ve:
+            logger.error("Answer verification error: %s", ve)
+
+    if errors and not all_questions:
+        logger.error("All question types failed. Raising 502 HTTPException.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI question generation failed for all types: {'; '.join(errors)}",
+        )
 
     # Optionally persist to assessment
     if assessment_id:
+        logger.info("Persisting %d questions to assessment_id=%s", len(all_questions), assessment_id)
         a = db.query(Assessment).filter(Assessment.id == assessment_id).first()
         if not a:
+            logger.error("Assessment %s not found", assessment_id)
             raise HTTPException(status_code=404, detail="Assessment not found")
+        logger.info("Assessment found. Saving questions to DB...")
 
         saved = []
         for i, q in enumerate(all_questions):
@@ -101,14 +134,18 @@ def generate_questions(
                 difficulty=q.get("difficulty", payload.difficulty),
                 prompt=q.get("prompt", ""),
                 options=q.get("options"),
-                correct_answer=str(q.get("correct_answer", "")),
+                correct_answer=q.get("correct_answer"),
                 test_cases=q.get("test_cases"),
                 points=q.get("points", 10),
                 order=i,
             )
             db.add(question)
             saved.append(question)
+        logger.info("About to commit %d questions...", len(saved))
         db.commit()
+        logger.info("Questions committed successfully.")
+        _total_elapsed = _time.perf_counter() - _route_start
+        logger.info("=== GENERATE QUESTIONS COMPLETED in %.2fs ===", _total_elapsed)
 
         return {
             "generated": len(all_questions),
@@ -124,6 +161,8 @@ def generate_questions(
             ],
         }
 
+    _total_elapsed = _time.perf_counter() - _route_start
+    logger.info("=== GENERATE QUESTIONS COMPLETED (no assessment_id) in %.2fs ===", _total_elapsed)
     return {"generated": len(all_questions), "questions": all_questions}
 
 
@@ -242,9 +281,15 @@ def evaluate_candidate(
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"AI evaluation failed: {str(e)}")
 
-    # Persist scores
-    composite_score = report.get("composite_score")
-    report["recommendation"] = recommendation_from_score(composite_score)
+    # Override AI composite_score with deterministic point-based calculation
+    from app.api.routes.attempts import compute_deterministic_score
+    det = compute_deterministic_score(assessment.id, attempt.id, db)
+    composite_score = det["total_score"]
+    report["composite_score"] = composite_score
+    report["deterministic_scoring"] = det
+
+    pass_threshold = float(assessment.pass_score or 0)
+    report["result"] = "PASS" if (composite_score or 0) >= pass_threshold else "FAIL"
     attempt.evaluation_report = report
     attempt.total_score = composite_score
     attempt.technical_score = report.get("technical_score")
@@ -252,8 +297,7 @@ def evaluate_candidate(
     attempt.status = "evaluated"
     # Determine pass/fail based on assessment.pass_score and optional section_cutoffs
     try:
-        total_score = float(report.get("composite_score", 0) or 0)
-        total_score = max(0.0, min(100.0, total_score))
+        total_score = max(0.0, min(100.0, composite_score or 0))
         pass_threshold = float(assessment.pass_score or 0)
         overall_pass = total_score >= pass_threshold
 
@@ -261,7 +305,6 @@ def evaluate_candidate(
         section_cutoffs = getattr(assessment, "section_cutoffs", None) or {}
         per_type_ok = True
         if section_cutoffs:
-            # compute possible and earned per type
             qrs = db.query(Question).filter(Question.assessment_id == assessment.id).all()
             type_totals: dict = {}
             type_earned: dict = {}
@@ -270,7 +313,6 @@ def evaluate_candidate(
                 type_totals[t] = type_totals.get(t, 0) + (q.points or 0)
                 type_earned.setdefault(t, 0)
 
-            # MCQ answers
             answers = db.query(CandidateAnswer).filter(CandidateAnswer.attempt_id == attempt.id).all()
             for ans in answers:
                 q = ans.question
@@ -279,8 +321,6 @@ def evaluate_candidate(
                 if ans.is_correct:
                     type_earned[q.type] = type_earned.get(q.type, 0) + (q.points or 0)
 
-            # Code submissions: proportional on passed_cases/total_cases
-            # load submissions ordered by newest first so the first record per question is the latest
             submissions = (
                 db.query(CodeSubmission)
                 .filter(CodeSubmission.attempt_id == attempt.id)
@@ -289,7 +329,6 @@ def evaluate_candidate(
             )
             latest_sub: dict = {}
             for s in submissions:
-                # keep the first (newest) submission seen per question
                 latest_sub.setdefault(s.question_id, s)
             for q in qrs:
                 if q.id in latest_sub:
@@ -298,7 +337,6 @@ def evaluate_candidate(
                         ratio = float(s.passed_cases or 0) / float(s.total_cases)
                         type_earned[q.type] = type_earned.get(q.type, 0) + (q.points or 0) * ratio
 
-            # Evaluate cutoffs
             for t, cutoff in (section_cutoffs or {}).items():
                 possible = type_totals.get(t, 0)
                 if possible <= 0:
@@ -316,6 +354,36 @@ def evaluate_candidate(
         attempt.passed = overall_pass and per_type_ok
     except Exception:
         attempt.passed = None
+    # Per-question results
+    per_question_results = []
+    for sub in latest_by_question.values():
+        q = db.query(Question).filter(Question.id == sub.question_id).first()
+        per_question_results.append({
+            "question_id": str(sub.question_id),
+            "type": "coding",
+            "prompt": q.prompt[:200] if q else "N/A",
+            "verdict": sub.verdict,
+            "passed_cases": sub.passed_cases,
+            "total_cases": sub.total_cases,
+        })
+    for ans in stored_answers:
+        q = ans.question
+        correct_idx = None
+        if q and q.correct_answer is not None:
+            try:
+                correct_idx = int(q.correct_answer)
+            except ValueError:
+                pass
+        per_question_results.append({
+            "question_id": str(ans.question_id),
+            "type": q.type if q else "mcq",
+            "prompt": q.prompt[:200] if q else "N/A",
+            "answer_index": ans.answer_index,
+            "is_correct": ans.is_correct,
+            "correct_index": correct_idx,
+        })
+    report["per_question_results"] = per_question_results
+
     if payload.proctoring_data:
         attempt.proctoring_summary = payload.proctoring_data
     db.commit()
@@ -328,6 +396,6 @@ def evaluate_candidate(
 
 
 @router.post("/adaptive-difficulty")
-def adaptive_difficulty(score: float):
+def adaptive_difficulty(payload: AdaptiveDifficultyRequest):
     """Return next difficulty level based on running score."""
-    return {"difficulty": ai_service.next_question_difficulty(score)}
+    return {"difficulty": ai_service.next_question_difficulty(payload.score)}

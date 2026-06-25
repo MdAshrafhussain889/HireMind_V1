@@ -3,10 +3,13 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
+import { LoadingSkeleton, Spinner } from "@/components/LoadingSkeleton";
 import { api, ApiError } from "@/lib/api";
 import { useAuthStore } from "@/store/auth";
+import type { Question } from "@/types";
 
 const QUESTION_TYPES = ["mcq", "coding", "sql", "aptitude"];
+const DIFFICULTIES = ["easy", "medium", "hard"];
 
 type TemplateConfig = {
   role: string;
@@ -88,6 +91,8 @@ const TEMPLATES: Record<string, TemplateConfig> = {
 export default function NewAssessmentPage() {
   const router = useRouter();
   const token = useAuthStore((s) => s.accessToken)!;
+
+  const [step, setStep] = useState<"form" | "generating" | "preview" | "saving">("form");
   const [title, setTitle] = useState("");
   const [template, setTemplate] = useState("Custom Assessment");
   const [role, setRole] = useState("Backend Engineer");
@@ -100,15 +105,26 @@ export default function NewAssessmentPage() {
   const [duration, setDuration] = useState(60);
   const [passScore, setPassScore] = useState(70);
   const [proctoring, setProctoring] = useState(true);
-  const [generateAi, setGenerateAi] = useState(true);
   const [questionCounts, setQuestionCounts] = useState<Record<string, number>>({
     mcq: 10,
     coding: 2,
     sql: 5,
     aptitude: 10,
   });
+  const [difficulties, setDifficulties] = useState<Record<string, string>>(
+    Object.fromEntries(QUESTION_TYPES.map((t) => [t, "medium"])),
+  );
+  const [sectionCutoffs, setSectionCutoffs] = useState<Record<string, number>>({});
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
+  const [assessmentId, setAssessmentId] = useState<string | null>(null);
+  const [previewQuestions, setPreviewQuestions] = useState<Question[]>([]);
+  const [editQuestion, setEditQuestion] = useState<Question | null>(null);
+  const [editForm, setEditForm] = useState<Partial<Question>>({});
+  const [showAddQuestion, setShowAddQuestion] = useState(false);
 
   const selectedQuestionCount = types.reduce(
     (total, type) => total + (Number(questionCounts[type]) || 0),
@@ -128,6 +144,7 @@ export default function NewAssessmentPage() {
     setRole(next.role);
     setSkills(next.skills);
     setQuestionCounts(next.counts);
+    setSectionCutoffs({});
     setDuration(next.duration);
     setPassScore(next.passScore);
     setTypes(next.types);
@@ -137,20 +154,18 @@ export default function NewAssessmentPage() {
     }
   }
 
-  async function handleSubmit(e: FormEvent) {
+  async function handleCreateAndGenerate(e: FormEvent) {
     e.preventDefault();
-    if (types.length === 0) {
-      setError("Select at least one question type");
-      return;
-    }
-    if (generateAi && selectedQuestionCount <= 0) {
-      setError("Set at least one question");
-      return;
-    }
+    if (types.length === 0) { setError("Select at least one question type"); return; }
+    if (selectedQuestionCount <= 0) { setError("Set at least one question"); return; }
 
     setError("");
     setLoading(true);
+    setStep("generating");
     try {
+      const cutoffEntries = Object.entries(sectionCutoffs).filter(([, v]) => v > 0 && v <= 100);
+      const section_cutoffs = cutoffEntries.length > 0 ? Object.fromEntries(cutoffEntries) : undefined;
+
       const assessment = await api.createAssessment(token, {
         title,
         role,
@@ -159,6 +174,9 @@ export default function NewAssessmentPage() {
         proctoring,
         adaptive: false,
         pass_score: passScore,
+        start_date: startDate || undefined,
+        end_date: endDate || undefined,
+        section_cutoffs,
         proctoring_options: {
           webcamMonitoring: proctoring,
           tabSwitchDetection: proctoring,
@@ -169,38 +187,264 @@ export default function NewAssessmentPage() {
           aiChatDetection: proctoring,
         },
       });
+      setAssessmentId(assessment.id);
 
-      if (generateAi) {
-        const countsFiltered = Object.fromEntries(
-          Object.entries(questionCounts).filter(([key]) => types.includes(key)),
-        );
-        await api.generateQuestions(
-          token,
-          {
-            role,
-            skills: skills.split(",").map((s) => s.trim()).filter(Boolean),
-            difficulty: "medium",
-            types,
-            counts: countsFiltered,
-            job_description: jobDescription,
-            experience_level: experienceLevel,
-          },
-          assessment.id,
-        );
-      }
+      const countsFiltered = Object.fromEntries(
+        Object.entries(questionCounts).filter(([key]) => types.includes(key)),
+      );
+      const diffsFiltered = Object.fromEntries(
+        Object.entries(difficulties).filter(([key]) => types.includes(key)),
+      );
 
-      router.push(`/recruiter/assessments/${assessment.id}`);
+      const result = await api.generateQuestions(token, {
+        role,
+        skills: skills.split(",").map((s) => s.trim()).filter(Boolean),
+        difficulty: "medium",
+        difficulties: diffsFiltered,
+        types,
+        counts: countsFiltered,
+        job_description: jobDescription,
+        experience_level: experienceLevel,
+      });
+
+      const questions: Question[] = (result.questions ?? []).map((q: any, i: number) => ({
+        id: q.id ?? `preview-${i}`,
+        type: q.type ?? "mcq",
+        difficulty: q.difficulty ?? "medium",
+        prompt: q.prompt ?? "",
+        options: q.options ?? [],
+        correct_answer: q.correct_answer ?? null,
+        test_cases: q.test_cases ?? [],
+        points: q.points ?? 10,
+        order: i,
+      }));
+      setPreviewQuestions(questions);
+      setStep("preview");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to create assessment");
+      const msg = err instanceof ApiError ? err.message : "";
+      if (msg.includes("429") || msg.includes("insufficient_quota")) {
+        setError("AI question generation failed: OpenAI API quota exceeded. Please check your billing plan.");
+      } else {
+        setError(msg || "Failed to create assessment");
+      }
+      setStep("form");
     } finally {
       setLoading(false);
     }
   }
 
+  async function handleSaveQuestions() {
+    if (!assessmentId) return;
+    setStep("saving");
+    setLoading(true);
+    try {
+      const questions = previewQuestions.map((q) => ({
+        type: q.type,
+        difficulty: q.difficulty,
+        prompt: q.prompt,
+        options: q.options,
+        correct_answer: q.correct_answer ? String(q.correct_answer) : null,
+        test_cases: q.test_cases,
+        points: q.points,
+      }));
+      await api.batchSaveQuestions(token, assessmentId, questions);
+      router.push(`/recruiter/assessments/${assessmentId}`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to save questions");
+      setStep("preview");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleRegenerateType(type: string) {
+    if (!assessmentId) return;
+    setLoading(true);
+    try {
+      const diffsFiltered = Object.fromEntries(
+        Object.entries(difficulties).filter(([key]) => key === type),
+      );
+      const result = await api.generateQuestions(token, {
+        role,
+        skills: skills.split(",").map((s) => s.trim()).filter(Boolean),
+        difficulty: difficulties[type] ?? "medium",
+        difficulties: diffsFiltered,
+        types: [type],
+        counts: { [type]: questionCounts[type] ?? 1 },
+        job_description: jobDescription,
+        experience_level: experienceLevel,
+      });
+
+      const newQuestions: Question[] = (result.questions ?? []).map((q: any, i: number) => ({
+        id: `preview-${type}-${Date.now()}-${i}`,
+        type: q.type ?? type,
+        difficulty: q.difficulty ?? difficulties[type] ?? "medium",
+        prompt: q.prompt ?? "",
+        options: q.options ?? [],
+        correct_answer: q.correct_answer ?? null,
+        test_cases: q.test_cases ?? [],
+        points: q.points ?? 10,
+        order: i,
+      }));
+
+      setPreviewQuestions((prev) => [
+        ...prev.filter((q) => q.type !== type),
+        ...newQuestions,
+      ]);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : `Failed to regenerate ${type} questions`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleEditStart(q: Question) {
+    setEditQuestion(q);
+    setEditForm({ ...q, correct_answer: q.correct_answer ?? "" });
+  }
+
+  function handleEditSave() {
+    if (!editQuestion) return;
+    setPreviewQuestions((prev) =>
+      prev.map((q) => (q.id === editQuestion.id ? { ...q, ...editForm } as Question : q)),
+    );
+    setEditQuestion(null);
+    setEditForm({});
+  }
+
+  function handleDeletePreviewQuestion(id: string) {
+    setPreviewQuestions((prev) => prev.filter((q) => q.id !== id));
+  }
+
+  // ── Render ──────────────────────────────────────────────────────────────────
+
+  if (step === "generating") {
+    return (
+      <div className="mx-auto max-w-4xl px-4 sm:px-6">
+        <Link href="/recruiter" className="text-sm text-muted hover:text-accent">← Back</Link>
+        <div className="card-panel mt-6 flex flex-col items-center gap-4 py-12">
+          <Spinner />
+          <p className="text-muted">Creating assessment and generating questions with AI...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (step === "saving") {
+    return (
+      <div className="mx-auto max-w-4xl px-4 sm:px-6">
+        <div className="card-panel mt-6 flex flex-col items-center gap-4 py-12">
+          <Spinner />
+          <p className="text-muted">Saving questions...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (step === "preview" && assessmentId) {
+    const grouped = previewQuestions.reduce<Record<string, Question[]>>((acc, q) => {
+      (acc[q.type] ??= []).push(q);
+      return acc;
+    }, {});
+
+    return (
+      <div className="mx-auto max-w-4xl px-4 sm:px-6">
+        <div className="mt-4 flex items-center justify-between">
+          <div>
+            <h1 className="font-sans text-2xl font-extrabold">Review Questions</h1>
+            <p className="mt-1 text-sm text-muted">{previewQuestions.length} questions generated for "{title}"</p>
+          </div>
+          <div className="flex gap-2">
+            <button type="button" className="btn-secondary" onClick={() => { setStep("form"); setError(""); }}>
+              Back to Edit
+            </button>
+          </div>
+        </div>
+
+        {error && <p className="mt-4 text-sm text-red">{error}</p>}
+
+        {Object.entries(grouped).map(([type, questions]) => (
+          <section key={type} className="card-panel mt-6">
+            <div className="flex items-center justify-between">
+              <h2 className="font-sans text-lg font-bold uppercase text-accent">{type} ({questions.length})</h2>
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                disabled={loading}
+                onClick={() => handleRegenerateType(type)}
+              >
+                {loading ? "Regenerating..." : "Regenerate"}
+              </button>
+            </div>
+            <div className="mt-4 space-y-4">
+              {questions.map((q, i) => (
+                <div key={q.id} className="rounded-lg border border-border bg-surface p-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-muted">#{i + 1}</span>
+                    <span className="badge border border-border text-gold">{q.difficulty}</span>
+                    <span className="text-muted">{q.points} pts</span>
+                    <div className="ml-auto flex gap-2">
+                      <button type="button" className="text-xs text-accent hover:underline" onClick={() => handleEditStart(q)}>Edit</button>
+                      <button type="button" className="text-xs text-red hover:underline" onClick={() => handleDeletePreviewQuestion(q.id)}>Remove</button>
+                    </div>
+                  </div>
+                  <div className="mt-2 text-sm max-h-20 overflow-auto whitespace-pre-wrap">{q.prompt}</div>
+                  {q.options && q.options.length > 0 && (
+                    <div className="mt-1 space-y-0.5 text-xs text-muted">
+                      {q.options.slice(0, 4).map((opt, oi) => (
+                        <div key={oi} className={oi === Number(q.correct_answer) ? "text-green" : ""}>
+                          {String.fromCharCode(65 + oi)}. {opt} {oi === Number(q.correct_answer) && "✓"}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        ))}
+
+        <div className="mt-6 flex items-center justify-between border-t border-border pt-5">
+          <button type="button" className="btn-secondary" onClick={() => { setShowAddQuestion(true); setError(""); }}>
+            + Add Manual Question
+          </button>
+          <div className="flex gap-3">
+            {error && <p className="text-sm text-red">{error}</p>}
+            <button type="button" className="btn-primary" disabled={loading} onClick={handleSaveQuestions}>
+              {loading ? <><Spinner /> Saving...</> : `Save ${previewQuestions.length} Questions`}
+            </button>
+          </div>
+        </div>
+
+        {showAddQuestion && (
+          <AddQuestionModal
+            onSave={(q: any) => {
+              setPreviewQuestions((prev) => [...prev, q]);
+              setShowAddQuestion(false);
+            }}
+            onClose={() => setShowAddQuestion(false)}
+          />
+        )}
+
+        {editQuestion && (
+          <EditQuestionModal
+            question={editQuestion}
+            form={editForm}
+            onChange={setEditForm}
+            onSave={handleEditSave}
+            onClose={() => setEditQuestion(null)}
+          />
+        )}
+      </div>
+    );
+  }
+
+  // ── Form Step ───────────────────────────────────────────────────────────────
+
   return (
     <div className="mx-auto max-w-4xl px-4 sm:px-6">
       <Link href="/recruiter" className="text-sm text-muted hover:text-accent">
-        Back to dashboard
+        ← Back to dashboard
       </Link>
 
       <div className="mt-4 flex flex-wrap items-end justify-between gap-4">
@@ -224,17 +468,11 @@ export default function NewAssessmentPage() {
         </select>
       </div>
 
-      <form onSubmit={handleSubmit} className="card-panel mt-6 space-y-6">
+      <form onSubmit={handleCreateAndGenerate} className="card-panel mt-6 space-y-6">
         <div className="grid gap-4 md:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs text-muted">Assessment Name</label>
-            <input
-              className="input-field"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Backend Engineer Hiring"
-              required
-            />
+            <input className="input-field" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Backend Engineer Hiring" required />
           </div>
           <div>
             <label className="mb-1 block text-xs text-muted">Target Role</label>
@@ -246,11 +484,7 @@ export default function NewAssessmentPage() {
           </div>
           <div>
             <label className="mb-1 block text-xs text-muted">Experience Level</label>
-            <select
-              className="input-field"
-              value={experienceLevel}
-              onChange={(e) => setExperienceLevel(e.target.value)}
-            >
+            <select className="input-field" value={experienceLevel} onChange={(e) => setExperienceLevel(e.target.value)}>
               <option>Fresher</option>
               <option>0-1 Years</option>
               <option>1-3 Years</option>
@@ -259,25 +493,20 @@ export default function NewAssessmentPage() {
             </select>
           </div>
           <div>
-            <label className="mb-1 block text-xs text-muted">Duration</label>
-            <input
-              className="input-field"
-              type="number"
-              min={15}
-              value={duration}
-              onChange={(e) => setDuration(Number(e.target.value))}
-            />
+            <label className="mb-1 block text-xs text-muted">Duration (min)</label>
+            <input className="input-field" type="number" min={15} value={duration} onChange={(e) => setDuration(Number(e.target.value))} />
           </div>
           <div>
-            <label className="mb-1 block text-xs text-muted">Pass Score</label>
-            <input
-              className="input-field"
-              type="number"
-              min={0}
-              max={100}
-              value={passScore}
-              onChange={(e) => setPassScore(Number(e.target.value))}
-            />
+            <label className="mb-1 block text-xs text-muted">Pass Score (%)</label>
+            <input className="input-field" type="number" min={0} max={100} value={passScore} onChange={(e) => setPassScore(Number(e.target.value))} />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-muted">Start Date</label>
+            <input className="input-field" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-muted">End Date</label>
+            <input className="input-field" type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} min={startDate || undefined} />
           </div>
         </div>
 
@@ -285,26 +514,16 @@ export default function NewAssessmentPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-sm font-semibold">Question Sections</p>
-              <p className="text-xs text-muted">{selectedQuestionCount} questions selected</p>
+              <p className="text-xs text-muted">{selectedQuestionCount} questions (AI-generated)</p>
             </div>
-            <label className="flex items-center gap-2 text-sm text-muted">
-              <input type="checkbox" checked={generateAi} onChange={(e) => setGenerateAi(e.target.checked)} />
-              Generate with AI
-            </label>
           </div>
 
           <div className="mt-4 flex flex-wrap gap-2">
             {QUESTION_TYPES.map((type) => (
-              <button
-                key={type}
-                type="button"
-                onClick={() => toggleType(type)}
+              <button key={type} type="button" onClick={() => toggleType(type)}
                 className={`rounded border px-3 py-1.5 text-xs uppercase ${
-                  types.includes(type)
-                    ? "border-accent bg-accent/10 text-accent"
-                    : "border-border text-muted"
-                }`}
-              >
+                  types.includes(type) ? "border-accent bg-accent/10 text-accent" : "border-border text-muted"
+                }`}>
                 {type}
               </button>
             ))}
@@ -312,19 +531,33 @@ export default function NewAssessmentPage() {
 
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             {types.map((type) => (
-              <div key={type}>
-                <label className="mb-1 block text-xs uppercase text-muted">{type}</label>
-                <input
-                  className="input-field"
-                  type="number"
-                  min={0}
-                  max={50}
-                  value={questionCounts[type] ?? 0}
-                  onChange={(e) =>
-                    setQuestionCounts((prev) => ({ ...prev, [type]: Number(e.target.value) }))
-                  }
-                  disabled={!generateAi}
-                />
+              <div key={type} className="rounded-lg border border-border/60 p-3">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs uppercase text-muted">{type}</label>
+                  <select
+                    className="rounded border border-border bg-card px-2 py-1 text-xs"
+                    value={difficulties[type] ?? "medium"}
+                    onChange={(e) => setDifficulties((prev) => ({ ...prev, [type]: e.target.value }))}
+                  >
+                    {DIFFICULTIES.map((d) => <option key={d}>{d}</option>)}
+                  </select>
+                </div>
+                <div className="mt-2 flex items-center gap-3">
+                  <div className="flex-1">
+                    <label className="mb-0.5 block text-[10px] text-muted">Count</label>
+                    <input className="input-field" type="number" min={0} max={50}
+                      value={questionCounts[type] ?? 0}
+                      onChange={(e) => setQuestionCounts((prev) => ({ ...prev, [type]: Number(e.target.value) }))}
+                    />
+                  </div>
+                  <div className="w-20">
+                    <label className="mb-0.5 block text-[10px] text-muted">Cutoff %</label>
+                    <input className="input-field text-xs" type="number" min={0} max={100} placeholder="--"
+                      value={sectionCutoffs[type] ?? ""}
+                      onChange={(e) => setSectionCutoffs((prev) => ({ ...prev, [type]: e.target.value ? Number(e.target.value) : 0 }))}
+                    />
+                  </div>
+                </div>
               </div>
             ))}
           </div>
@@ -337,12 +570,165 @@ export default function NewAssessmentPage() {
           </label>
           <div className="flex flex-wrap items-center justify-end gap-3">
             {error && <p className="text-sm text-red">{error}</p>}
-            <button type="submit" className="btn-primary" disabled={loading}>
-              {loading ? "Creating..." : "Create Assessment"}
+            <button type="submit" className="btn-primary inline-flex items-center gap-2" disabled={loading}>
+              {loading ? <><Spinner /> Creating...</> : "Generate Questions"}
             </button>
           </div>
         </div>
       </form>
+    </div>
+  );
+}
+
+// ── Add Question Modal ──────────────────────────────────────────────────────────
+
+function AddQuestionModal({ onSave, onClose }: {
+  onSave: (q: { type: string; difficulty: string; prompt: string; options: string[]; correct_answer: string | null; test_cases: any[]; points: number }) => void;
+  onClose: () => void;
+}) {
+  const [type, setType] = useState("mcq");
+  const [difficulty, setDifficulty] = useState("medium");
+  const [prompt, setPrompt] = useState("");
+  const [options, setOptions] = useState<string[]>(["", "", "", ""]);
+  const [correctAnswer, setCorrectAnswer] = useState(0);
+  const [points, setPoints] = useState(10);
+
+  function handleSave() {
+    if (!prompt.trim()) return;
+    onSave({
+      type,
+      difficulty,
+      prompt: prompt.trim(),
+      options: type === "mcq" || type === "aptitude" ? options : [],
+      correct_answer: type === "mcq" || type === "aptitude" ? String(correctAnswer) : null,
+      test_cases: type === "coding" || type === "sql" ? [] : [],
+      points,
+    });
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
+      <div className="card-panel mx-4 w-full max-w-2xl max-h-[90vh] overflow-y-auto">
+        <h3 className="font-sans text-lg font-bold">Add Question</h3>
+        <div className="mt-4 space-y-3">
+          <div className="flex gap-3">
+            <div className="flex-1">
+              <label className="mb-1 block text-xs text-muted">Type</label>
+              <select className="input-field" value={type} onChange={(e) => { setType(e.target.value); setCorrectAnswer(0); }}>
+                {QUESTION_TYPES.map((t) => <option key={t}>{t}</option>)}
+              </select>
+            </div>
+            <div className="w-32">
+              <label className="mb-1 block text-xs text-muted">Difficulty</label>
+              <select className="input-field" value={difficulty} onChange={(e) => setDifficulty(e.target.value)}>
+                {DIFFICULTIES.map((d) => <option key={d}>{d}</option>)}
+              </select>
+            </div>
+            <div className="w-24">
+              <label className="mb-1 block text-xs text-muted">Points</label>
+              <input className="input-field" type="number" min={1} value={points} onChange={(e) => setPoints(Number(e.target.value))} />
+            </div>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-muted">Prompt</label>
+            <textarea className="input-field min-h-[80px]" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          </div>
+          {(type === "mcq" || type === "aptitude") && (
+            <div>
+              <label className="mb-1 block text-xs text-muted">Options (4 required)</label>
+              {options.map((opt, i) => (
+                <div key={i} className="mb-1 flex items-center gap-2">
+                  <span className="text-xs text-muted w-5">{String.fromCharCode(65 + i)}.</span>
+                  <input className="input-field flex-1" value={opt}
+                    onChange={(e) => setOptions((prev) => { const next = [...prev]; next[i] = e.target.value; return next; })}
+                  />
+                  <input type="radio" name="correct" checked={correctAnswer === i}
+                    onChange={() => setCorrectAnswer(i)} title="Correct answer"
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+          {(type === "coding" || type === "sql") && (
+            <p className="text-xs text-muted">Test cases can be added after saving on the detail page.</p>
+          )}
+        </div>
+        <div className="mt-6 flex justify-end gap-3">
+          <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="button" className="btn-primary" onClick={handleSave} disabled={!prompt.trim()}>Add Question</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Edit Question Modal ─────────────────────────────────────────────────────────
+
+function EditQuestionModal({ question, form, onChange, onSave, onClose }: {
+  question: Question;
+  form: Record<string, any>;
+  onChange: (f: Record<string, any>) => void;
+  onSave: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
+      <div className="card-panel mx-4 w-full max-w-2xl max-h-[90vh] overflow-y-auto">
+        <h3 className="font-sans text-lg font-bold">Edit Question</h3>
+        <div className="mt-4 space-y-3">
+          <div className="flex gap-3">
+            <div className="flex-1">
+              <label className="mb-1 block text-xs text-muted">Type</label>
+              <select className="input-field" value={form.type ?? question.type}
+                onChange={(e) => onChange({ ...form, type: e.target.value })}>
+                {QUESTION_TYPES.map((t) => <option key={t}>{t}</option>)}
+              </select>
+            </div>
+            <div className="w-32">
+              <label className="mb-1 block text-xs text-muted">Difficulty</label>
+              <select className="input-field" value={form.difficulty ?? question.difficulty}
+                onChange={(e) => onChange({ ...form, difficulty: e.target.value })}>
+                {DIFFICULTIES.map((d) => <option key={d}>{d}</option>)}
+              </select>
+            </div>
+            <div className="w-24">
+              <label className="mb-1 block text-xs text-muted">Points</label>
+              <input className="input-field" type="number" min={1}
+                value={form.points ?? question.points}
+                onChange={(e) => onChange({ ...form, points: Number(e.target.value) })}
+              />
+            </div>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-muted">Prompt</label>
+            <textarea className="input-field min-h-[100px]" value={form.prompt ?? question.prompt}
+              onChange={(e) => onChange({ ...form, prompt: e.target.value })} />
+          </div>
+          {(form.type ?? question.type) === "mcq" || (form.type ?? question.type) === "aptitude" ? (
+            <div>
+              <label className="mb-1 block text-xs text-muted">Options</label>
+              {((form.options ?? question.options) ?? []).slice(0, 4).map((opt: string, i: number) => (
+                <div key={i} className="mb-1 flex items-center gap-2">
+                  <span className="text-xs text-muted w-5">{String.fromCharCode(65 + i)}.</span>
+                  <input className="input-field flex-1" value={opt}
+                    onChange={(e) => {
+                      const opts = [...((form.options ?? question.options) ?? [])];
+                      opts[i] = e.target.value;
+                      onChange({ ...form, options: opts });
+                    }}
+                  />
+                  <input type="radio" name="edit-correct" checked={Number(form.correct_answer ?? question.correct_answer) === i}
+                    onChange={() => onChange({ ...form, correct_answer: String(i) })} title="Correct answer" />
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+        <div className="mt-6 flex justify-end gap-3">
+          <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="button" className="btn-primary" onClick={onSave}>Save</button>
+        </div>
+      </div>
     </div>
   );
 }

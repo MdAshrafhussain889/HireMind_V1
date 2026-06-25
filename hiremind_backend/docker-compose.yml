@@ -5,8 +5,6 @@ services:
       POSTGRES_USER: hiremind
       POSTGRES_PASSWORD: password
       POSTGRES_DB: hiremind
-    ports:
-      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
 
@@ -22,6 +20,10 @@ services:
       - "8000:8000"
     env_file:
       - .env
+    environment:
+      DATABASE_URL: postgresql://hiremind:password@db:5432/hiremind
+      REDIS_URL: redis://redis:6379/0
+      JUDGE0_API_URL: http://host.docker.internal:2358
     depends_on:
       - db
       - redis

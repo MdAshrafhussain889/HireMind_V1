@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import Any, List, Optional
 from uuid import UUID
-from datetime import datetime
+from datetime import date, datetime
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
@@ -28,13 +28,16 @@ class RegisterRequest(BaseModel):
         return v
 
 
+class RegisterResponse(BaseModel):
+    message: str
+    email: str
+    role: str
+    recruiter_status: Optional[str] = None
+
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
-
-
-class GoogleAuthRequest(BaseModel):
-    id_token: str
 
 
 class TokenResponse(BaseModel):
@@ -44,6 +47,14 @@ class TokenResponse(BaseModel):
     expires_in: int
     user_id: str
     role: str
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: UserOut
 
 
 class RefreshRequest(BaseModel):
@@ -58,10 +69,19 @@ class UserOut(BaseModel):
     email: EmailStr
     role: str
     is_active: bool
+    is_verified: bool = False
+    avatar_url: Optional[str] = None
+    last_login: Optional[datetime] = None
+    recruiter_status: Optional[str] = None
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class UserUpdateRequest(BaseModel):
+    full_name: Optional[str] = None
+    avatar_url: Optional[str] = None
 
 
 # ── Assessment ───────────────────────────────────────────────────────────────
@@ -73,8 +93,8 @@ class AssessmentCreateRequest(BaseModel):
     duration_minutes: int = 60
     proctoring: bool = True
     adaptive: bool = False
-    start_date: Optional[datetime] = None
-    end_date: Optional[datetime] = None
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
     pass_score: Optional[int] = 70
     proctoring_options: Optional[dict] = None
     section_cutoffs: Optional[dict] = None
@@ -116,8 +136,8 @@ class AssessmentOut(BaseModel):
     duration_minutes: int
     proctoring_enabled: bool
     adaptive: bool
-    start_date: Optional[datetime]
-    end_date: Optional[datetime]
+    start_date: Optional[date]
+    end_date: Optional[date]
     pass_score: int
     proctoring_options: Optional[dict]
     section_cutoffs: Optional[dict]
@@ -150,6 +170,7 @@ class GenerateQuestionsRequest(BaseModel):
     role: str
     skills: List[str]
     difficulty: str = "medium"
+    difficulties: Optional[dict] = None
     types: List[str]
     count: int = 5
     job_description: Optional[str] = None
@@ -173,6 +194,10 @@ class GenerateQuestionsRequest(BaseModel):
                 iv = 0
             out[str(k)] = iv
         return out
+
+
+class AdaptiveDifficultyRequest(BaseModel):
+    score: float
 
 
 class EvaluateRequest(BaseModel):
@@ -242,6 +267,96 @@ class ReportResponse(BaseModel):
     evaluation_report: Optional[dict]
     proctoring_summary: Optional[dict]
     submitted_at: Optional[datetime]
+
+    class Config:
+        from_attributes = True
+
+
+# ── Admin ──────────────────────────────────────────────────────────────────────
+
+class RecruiterApprovalRequest(BaseModel):
+    recruiter_id: UUID
+    action: str  # approve | reject
+    reason: Optional[str] = None
+
+
+class SystemStats(BaseModel):
+    total_users: int
+    total_recruiters: int
+    total_candidates: int
+    total_admins: int
+    pending_recruiters: int
+    total_assessments: int
+    total_attempts: int
+
+
+# ── Forgot / Reset Password ───────────────────────────────────────────────────
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    email: EmailStr
+    reset_token: str
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def password_length(cls, v: str) -> str:
+        if len(v) < 8:
+            raise ValueError("Password must be at least 8 characters")
+        return v
+
+
+# ── Question CRUD ─────────────────────────────────────────────────────────────
+
+class QuestionUpdateRequest(BaseModel):
+    type: Optional[str] = None
+    difficulty: Optional[str] = None
+    prompt: Optional[str] = None
+    options: Optional[List[str]] = None
+    correct_answer: Optional[str] = None
+    test_cases: Optional[List[dict]] = None
+    points: Optional[int] = None
+
+
+class QuestionCreateRequest(BaseModel):
+    type: str
+    difficulty: str = "medium"
+    prompt: str
+    options: Optional[List[str]] = None
+    correct_answer: Optional[str] = None
+    test_cases: Optional[List[dict]] = None
+    points: int = 10
+
+
+class DuplicateAssessmentResponse(BaseModel):
+    id: UUID
+    title: str
+    status: str
+    question_count: int
+    message: str
+
+
+class QuestionBatchRequest(BaseModel):
+    questions: List[QuestionCreateRequest]
+
+
+# ── Code Submissions ──────────────────────────────────────────────────────────
+
+class CodeSubmissionOut(BaseModel):
+    id: UUID
+    attempt_id: UUID
+    question_id: UUID
+    language: str
+    code: str
+    verdict: Optional[str]
+    passed_cases: int
+    total_cases: int
+    runtime_ms: Optional[float]
+    memory_kb: Optional[float]
+    submitted_at: datetime
 
     class Config:
         from_attributes = True

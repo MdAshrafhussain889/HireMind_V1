@@ -1,11 +1,11 @@
 import type {
   Assessment,
   AttemptSummary,
+  CodeSubmission,
   CodeSubmitResult,
   Question,
   RecruiterAttempt,
   ProctorSummary,
-  TokenResponse,
   User,
   UserRole,
 } from "@/types";
@@ -16,19 +16,29 @@ export function apiUrl(path = "") {
   return `${API_URL}${path}`;
 }
 
-export function wsUrl(path: string, token: string) {
+export function wsUrl(path: string) {
   const base = API_URL.replace(/^http/, "ws");
-  const joiner = path.includes("?") ? "&" : "?";
-  return `${base}${path}${joiner}token=${encodeURIComponent(token)}`;
+  return `${base}${path}`;
 }
+
+const ERROR_MAP: Record<string, string> = {
+  "502": "The server is temporarily unavailable. Please try again.",
+  "401": "Your session has expired. Please log in again.",
+  "409": "This resource already exists.",
+  "429": "Too many requests. Please wait a moment.",
+};
 
 export class ApiError extends Error {
   status: number;
 
   constructor(status: number, message: string) {
-    super(message);
+    super(message ?? ERROR_MAP[String(status)]);
     this.status = status;
   }
+}
+
+export function humanError(error: ApiError): string {
+  return ERROR_MAP[String(error.status)] ?? error.message;
 }
 
 async function request<T>(
@@ -51,14 +61,21 @@ async function request<T>(
   });
 
   if (!res.ok) {
-    let detail = res.statusText;
+    let detail: unknown = res.statusText;
     try {
       const body = await res.json();
-      detail = body.detail ?? JSON.stringify(body);
+      detail = body.detail ?? body.message ?? JSON.stringify(body);
     } catch {
       // ignore parse errors
     }
-    throw new ApiError(res.status, String(detail));
+    if (typeof detail !== "string") {
+      try {
+        detail = JSON.stringify(detail);
+      } catch {
+        detail = String(detail);
+      }
+    }
+    throw new ApiError(res.status, detail as string);
   }
 
   if (res.status === 204) {
@@ -69,36 +86,59 @@ async function request<T>(
 }
 
 export const api = {
-  register(data: {
-    name: string;
-    email: string;
-    password: string;
-    role: UserRole;
-  }) {
-    return request<TokenResponse>("/api/auth/register", {
+  // ── Auth ────────────────────────────────────────────────────────────────────
+  login(email: string, password: string) {
+    return request<{
+      access_token: string;
+      refresh_token: string;
+      token_type: string;
+      expires_in: number;
+      user: User;
+    }>("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify(data),
+      body: JSON.stringify({ email, password }),
     });
   },
 
-  login(data: { email: string; password: string }) {
-    return request<TokenResponse>("/api/auth/login", {
+  register(name: string, email: string, password: string, role: string) {
+    return request<{
+      message: string;
+      email: string;
+      role: string;
+      recruiter_status?: string;
+    }>("/api/auth/register", {
       method: "POST",
-      body: JSON.stringify(data),
+      body: JSON.stringify({ name, email, password, role }),
     });
-  },
-
-  me(token: string) {
-    return request<User>("/api/auth/me", {}, token);
   },
 
   refresh(refreshToken: string) {
-    return request<TokenResponse>("/api/auth/refresh", {
+    return request<{
+      access_token: string;
+      refresh_token: string;
+      token_type: string;
+      expires_in: number;
+      user_id: string;
+      role: UserRole;
+    }>("/api/auth/refresh", {
       method: "POST",
       body: JSON.stringify({ refresh_token: refreshToken }),
     });
   },
 
+  logout(token: string) {
+    return request<void>("/api/auth/logout", { method: "POST" }, token);
+  },
+
+  getMe(token: string) {
+    return request<User>("/api/auth/me", {}, token);
+  },
+
+  updateMe(token: string, data: { full_name?: string; avatar_url?: string }) {
+    return request<User>("/api/auth/me", { method: "PATCH", body: JSON.stringify(data) }, token);
+  },
+
+  // ── Assessments ─────────────────────────────────────────────────────────────
   listAssessments(token: string, status?: string) {
     const q = status ? `?status=${status}` : "";
     return request<Assessment[]>(`/api/assessments/list${q}`, {}, token);
@@ -148,6 +188,7 @@ export const api = {
       role: string;
       skills: string[];
       difficulty: string;
+      difficulties?: Record<string, string>;
       types: string[];
       count?: number;
       counts?: Record<string, number>;
@@ -162,6 +203,16 @@ export const api = {
       { method: "POST", body: JSON.stringify(data) },
       token,
     );
+  },
+
+  getAttempt(token: string, attemptId: string) {
+    return request<{
+      attempt_id: string;
+      assessment_id: string;
+      status: string;
+      remaining_seconds: number;
+      started_at: string;
+    }>(`/api/attempts/${attemptId}`, {}, token);
   },
 
   startAttempt(token: string, assessmentId: string) {
@@ -266,7 +317,115 @@ export const api = {
     return request<ProctorSummary>(`/api/proctor/session/${attemptId}/summary`, {}, token);
   },
 
+  duplicateAssessment(token: string, assessmentId: string) {
+    return request<Assessment>(`/api/assessments/${assessmentId}/duplicate`, {
+      method: "POST",
+    }, token);
+  },
+
+  deleteAssessment(token: string, assessmentId: string) {
+    return request<void>(`/api/assessments/${assessmentId}`, {
+      method: "DELETE",
+    }, token);
+  },
+
+  addQuestion(token: string, assessmentId: string, data: {
+    type: string;
+    difficulty?: string;
+    prompt: string;
+    options?: string[] | null;
+    correct_answer?: string | null;
+    test_cases?: { input?: string; expected_output?: string }[] | null;
+    points?: number;
+  }) {
+    return request<Question>(`/api/assessments/${assessmentId}/questions`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }, token);
+  },
+
+  updateQuestion(token: string, assessmentId: string, questionId: string, data: {
+    type?: string;
+    difficulty?: string;
+    prompt?: string;
+    options?: string[] | null;
+    correct_answer?: string | null;
+    test_cases?: { input?: string; expected_output?: string }[] | null;
+    points?: number;
+  }) {
+    return request<Question>(`/api/assessments/${assessmentId}/questions/${questionId}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }, token);
+  },
+
+  deleteQuestion(token: string, assessmentId: string, questionId: string) {
+    return request<void>(`/api/assessments/${assessmentId}/questions/${questionId}`, {
+      method: "DELETE",
+    }, token);
+  },
+
+  batchSaveQuestions(token: string, assessmentId: string, questions: {
+    type: string;
+    difficulty?: string;
+    prompt: string;
+    options?: string[] | null;
+    correct_answer?: string | null;
+    test_cases?: { input?: string; expected_output?: string }[] | null;
+    points?: number;
+  }[]) {
+    return request<{ saved: number; questions: Question[] }>(
+      `/api/assessments/${assessmentId}/questions/batch`,
+      { method: "POST", body: JSON.stringify({ questions }) },
+      token,
+    );
+  },
+
+  // ── Admin ────────────────────────────────────────────────────────────────────
+  adminStats(token: string) {
+    return request<{
+      total_users: number;
+      total_recruiters: number;
+      total_candidates: number;
+      total_admins: number;
+      pending_recruiters: number;
+      total_assessments: number;
+      total_attempts: number;
+    }>("/api/admin/stats", {}, token);
+  },
+
+  adminPendingRecruiters(token: string) {
+    return request<User[]>("/api/admin/recruiters/pending", {}, token);
+  },
+
+  adminApproveRecruiter(token: string, recruiterId: string, action: string) {
+    return request<User>("/api/admin/recruiters/approve", {
+      method: "POST",
+      body: JSON.stringify({ recruiter_id: recruiterId, action }),
+    }, token);
+  },
+
+  adminListUsers(token: string) {
+    return request<User[]>("/api/admin/users", {}, token);
+  },
+
+  adminToggleUserStatus(token: string, userId: string) {
+    return request<{ id: string; is_active: boolean }>(
+      `/api/admin/users/${userId}/toggle-status`,
+      { method: "PATCH" },
+      token,
+    );
+  },
+
   codeLanguages() {
     return request<{ languages: string[] }>("/api/code/languages");
+  },
+
+  getCodeSubmissions(token: string, attemptId: string, questionId: string) {
+    return request<CodeSubmission[]>(
+      `/api/code/submissions/${attemptId}/${questionId}`,
+      {},
+      token,
+    );
   },
 };

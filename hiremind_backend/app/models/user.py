@@ -21,15 +21,38 @@ class User(Base):
     email = Column(String(255), unique=True, nullable=False, index=True)
     hashed_password = Column(String(255))
     role = Column(SAEnum("candidate", "recruiter", "admin", name="user_role"), nullable=False)
-    google_id = Column(String(255), unique=True, nullable=True)
     is_active = Column(Boolean, default=True)
+    is_verified = Column(Boolean, default=False)
+    avatar_url = Column(String(500), nullable=True)
+    last_login = Column(DateTime(timezone=True), nullable=True)
+
+    # Recruiter approval fields
+    recruiter_status = Column(SAEnum("pending", "approved", "rejected", name="recruiter_status"), nullable=True)
+    approved_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    approved_at = Column(DateTime(timezone=True), nullable=True)
+    rejected_reason = Column(String(500), nullable=True)
+
     created_at = Column(DateTime(timezone=True), default=now_utc)
     updated_at = Column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
-
+    reset_token = Column(String(255), nullable=True)
+    reset_token_expiry = Column(DateTime(timezone=True), nullable=True)
     assessments = relationship("Assessment", back_populates="recruiter",
                                foreign_keys="Assessment.recruiter_id")
     attempts = relationship("AssessmentAttempt", back_populates="candidate",
                             foreign_keys="AssessmentAttempt.candidate_id")
+    refresh_tokens = relationship("RefreshToken", back_populates="user", cascade="all, delete-orphan")
+
+
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    token_hash = Column(String(255), nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), default=now_utc)
+
+    user = relationship("User", back_populates="refresh_tokens")
 
 
 class Assessment(Base):
@@ -53,7 +76,7 @@ class Assessment(Base):
     recruiter = relationship("User", back_populates="assessments",
                              foreign_keys=[recruiter_id])
     questions = relationship("Question", back_populates="assessment", cascade="all, delete-orphan")
-    attempts = relationship("AssessmentAttempt", back_populates="assessment")
+    attempts = relationship("AssessmentAttempt", back_populates="assessment", cascade="all, delete-orphan")
 
 
 class Question(Base):
@@ -76,6 +99,9 @@ class Question(Base):
 
 class AssessmentAttempt(Base):
     __tablename__ = "assessment_attempts"
+    __table_args__ = (
+        UniqueConstraint("assessment_id", "candidate_id", name="uq_attempt_assessment_candidate"),
+    )
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id"), nullable=False)
     candidate_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
@@ -138,7 +164,8 @@ class ProctorEvent(Base):
     attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id"), nullable=False)
     event_type = Column(
         SAEnum("tab_switch", "face_missing", "fullscreen_exit", "multi_face",
-               "copy_paste", "other", name="proctor_event_type"),
+               "copy_paste", "audio_anomaly", "devtools_opened",
+               "window_blur", "other", name="proctor_event_type"),
         nullable=False
     )
     timestamp = Column(DateTime(timezone=True), default=now_utc)

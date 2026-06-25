@@ -8,27 +8,14 @@ import { formatDate } from "@/lib/utils";
 import { useAuthStore } from "@/store/auth";
 import type { Assessment, RecruiterAttempt } from "@/types";
 
-const recommendationStyles: Record<string, string> = {
-  strong_hire: "border-green/30 bg-green/10 text-green",
-  hire: "border-accent/30 bg-accent/10 text-accent",
-  borderline: "border-gold/30 bg-gold/10 text-gold",
-  no_hire: "border-red/30 bg-red/10 text-red",
-};
-
-function recommendationLabel(value: string | null) {
-  if (!value) return "—";
-  return value
-    .split("_")
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
 export default function RecruiterDashboard() {
   const token = useAuthStore((s) => s.accessToken)!;
   const [assessments, setAssessments] = useState<Assessment[]>([]);
   const [attempts, setAttempts] = useState<RecruiterAttempt[]>([]);
   const [loading, setLoading] = useState(true);
   const [evaluatingId, setEvaluatingId] = useState<string | null>(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     async function load() {
@@ -45,6 +32,20 @@ export default function RecruiterDashboard() {
     }
     load();
   }, [token]);
+
+  async function deleteAssessment(id: string) {
+    setDeleting(true);
+    try {
+      await api.deleteAssessment(token, id);
+      setAssessments((prev) => prev.filter((a) => a.id !== id));
+    } catch (err) {
+      console.error("Delete failed:", err);
+      alert("Delete failed. Check console for details.");
+    } finally {
+      setDeleting(false);
+      setDeleteConfirmId(null);
+    }
+  }
 
   async function evaluate(attemptId: string) {
     setEvaluatingId(attemptId);
@@ -73,7 +74,7 @@ export default function RecruiterDashboard() {
         </Link>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-3">
+      <div className="grid gap-4 md:grid-cols-5">
         <div className="card-panel">
           <p className="text-xs uppercase tracking-wider text-muted">Assessments</p>
           <p className="mt-2 font-sans text-3xl font-extrabold text-accent">
@@ -82,8 +83,20 @@ export default function RecruiterDashboard() {
         </div>
         <div className="card-panel">
           <p className="text-xs uppercase tracking-wider text-muted">Total Attempts</p>
-          <p className="mt-2 font-sans text-3xl font-extrabold text-green">
+          <p className="mt-2 font-sans text-3xl font-extrabold text-white">
             {attempts.length}
+          </p>
+        </div>
+        <div className="card-panel">
+          <p className="text-xs uppercase tracking-wider text-muted">Passed</p>
+          <p className="mt-2 font-sans text-3xl font-extrabold text-green">
+            {attempts.filter((a) => a.result === "PASS").length}
+          </p>
+        </div>
+        <div className="card-panel">
+          <p className="text-xs uppercase tracking-wider text-muted">Failed</p>
+          <p className="mt-2 font-sans text-3xl font-extrabold text-red">
+            {attempts.filter((a) => a.result === "FAIL").length}
           </p>
         </div>
         <div className="card-panel">
@@ -120,12 +133,21 @@ export default function RecruiterDashboard() {
                     </td>
                     <td className="py-3 text-muted">{formatDate(a.created_at)}</td>
                     <td className="py-3 text-right">
-                      <Link
-                        href={`/recruiter/assessments/${a.id}`}
-                        className="text-accent hover:underline"
-                      >
-                        Open
-                      </Link>
+                      <div className="flex justify-end gap-3">
+                        <Link
+                          href={`/recruiter/assessments/${a.id}`}
+                          className="text-accent hover:underline"
+                        >
+                          Open
+                        </Link>
+                        <button
+                          type="button"
+                          className="text-red hover:underline"
+                          onClick={() => setDeleteConfirmId(a.id)}
+                        >
+                          Delete
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -147,7 +169,7 @@ export default function RecruiterDashboard() {
                   <th className="pb-3">Candidate</th>
                   <th className="pb-3">Status</th>
                   <th className="pb-3">Score</th>
-                  <th className="pb-3">Recommendation</th>
+                  <th className="pb-3">Result</th>
                   <th className="pb-3">Submitted</th>
                   <th className="pb-3"></th>
                 </tr>
@@ -164,14 +186,13 @@ export default function RecruiterDashboard() {
                     </td>
                     <td className="py-3">{a.total_score ?? "—"}</td>
                     <td className="py-3">
-                      {a.recommendation ? (
-                        <span
-                          className={`badge border ${
-                            recommendationStyles[a.recommendation] ??
-                            "border-border bg-surface text-muted"
-                          }`}
-                        >
-                          {recommendationLabel(a.recommendation)}
+                      {a.result === "PASS" ? (
+                        <span className="badge border border-green/30 bg-green/10 text-green">
+                          PASS
+                        </span>
+                      ) : a.result === "FAIL" ? (
+                        <span className="badge border border-red/30 bg-red/10 text-red">
+                          FAIL
                         </span>
                       ) : (
                         <span className="text-muted">—</span>
@@ -205,6 +226,32 @@ export default function RecruiterDashboard() {
           </div>
         )}
       </section>
+      {deleteConfirmId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
+          <div className="card-panel mx-4 w-full max-w-md">
+            <h3 className="font-sans text-lg font-bold">Delete Assessment</h3>
+            <p className="mt-2 text-sm text-muted">Are you sure? This cannot be undone.</p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setDeleteConfirmId(null)}
+                disabled={deleting}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={() => deleteAssessment(deleteConfirmId)}
+                disabled={deleting}
+              >
+                {deleting ? "Deleting..." : "Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

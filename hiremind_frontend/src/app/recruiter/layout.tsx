@@ -1,5 +1,5 @@
 import { Navbar } from "@/components/Navbar";
-import { ProtectedRoute } from "@/components/ProtectedRoute";
+import { RouteGuard } from "@/components/RouteGuard";
 
 export default function RecruiterLayout({
   children,
@@ -7,9 +7,9 @@ export default function RecruiterLayout({
   children: React.ReactNode;
 }) {
   return (
-    <ProtectedRoute roles={["recruiter", "admin"]}>
+    <RouteGuard allowedRoles={["recruiter", "admin"]}>
       <Navbar />
       <div className="mx-auto max-w-6xl px-4 py-8">{children}</div>
-    </ProtectedRoute>
+    </RouteGuard>
   );
 }

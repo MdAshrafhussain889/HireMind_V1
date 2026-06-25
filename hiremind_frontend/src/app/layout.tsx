@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { DM_Mono, Syne } from "next/font/google";
 import "./globals.css";
-import { AuthProvider } from "@/components/AuthProvider";
+import { AuthHydrator } from "@/components/AuthHydrator";
 
 const syne = Syne({
   subsets: ["latin"],
@@ -15,7 +15,7 @@ const dmMono = DM_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "SmartSkale HireMind AI",
+  title: "HireMind AI",
   description: "Intelligent Adaptive Hiring & Assessment Platform",
 };
 
@@ -27,9 +27,8 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className={`${syne.variable} ${dmMono.variable} font-mono`}>
-        <AuthProvider>
-          <div className="min-h-screen px-4 sm:px-6 lg:px-8">{children}</div>
-        </AuthProvider>
+        <AuthHydrator />
+        <div className="min-h-screen px-4 sm:px-6 lg:px-8">{children}</div>
       </body>
     </html>
   );

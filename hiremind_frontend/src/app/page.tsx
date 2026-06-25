@@ -1,28 +1,51 @@
+"use client";
+
 import Link from "next/link";
+import { useEffect } from "react";
+import { useRouter } from "next/navigation";
 import { Navbar } from "@/components/Navbar";
+import { useAuthStore } from "@/store/auth";
 
 export default function HomePage() {
+  const router = useRouter();
+  const { isAuthenticated, role, hydrated } = useAuthStore();
+
+  useEffect(() => {
+    if (!hydrated || !isAuthenticated) return;
+    if (role === "recruiter") router.replace("/recruiter");
+    else if (role === "candidate") router.replace("/candidate");
+    else if (role === "admin") router.replace("/admin");
+  }, [hydrated, isAuthenticated, role, router]);
+
   return (
     <main>
       <Navbar />
       <section className="mx-auto flex max-w-4xl flex-col items-center px-4 py-24 text-center">
-        <p className="mb-4 rounded-full border border-accent/30 bg-accent/5 px-4 py-1 text-[11px] uppercase tracking-[0.3em] text-accent">
-          Enterprise AI Architecture
-        </p>
         <h1 className="font-sans text-5xl font-extrabold tracking-tight md:text-7xl">
-          SmartSkale <span className="text-accent">HireMind AI</span>
+          HireMind <span className="text-accent">AI</span>
         </h1>
         <p className="mt-6 max-w-2xl text-base text-muted md:text-lg">
           Intelligent adaptive hiring and assessment — AI question generation,
-          sandboxed code execution, live proctoring, and GPT-4o evaluation.
+          sandboxed code execution, live proctoring, and GPT-4o mini evaluation.
         </p>
         <div className="mt-10 flex flex-wrap justify-center gap-3">
-          <Link href="/register" className="btn-primary">
-            Get Started
-          </Link>
-          <Link href="/login" className="btn-secondary">
-            Sign In
-          </Link>
+          {isAuthenticated ? (
+            <Link
+              href={role === "recruiter" ? "/recruiter" : role === "candidate" ? "/candidate" : role === "admin" ? "/admin" : "/login"}
+              className="btn-primary"
+            >
+              Go to Dashboard
+            </Link>
+          ) : (
+            <>
+              <Link href="/register" className="btn-primary">
+                Get Started
+              </Link>
+              <Link href="/login" className="btn-secondary">
+                Sign in
+              </Link>
+            </>
+          )}
         </div>
         <div className="mt-16 grid w-full gap-4 text-left md:grid-cols-3">
           {[

@@ -11,6 +11,7 @@ class Settings(BaseSettings):
 
     # OpenAI
     openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
 
     # Judge0
     # Free local Judge0: docker compose -f docker-compose.judge0.yml up -d
@@ -23,15 +24,22 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 60
     refresh_token_expire_days: int = 7
 
-    # Google OAuth
-    google_client_id: str = ""
-    google_client_secret: str = ""
-
     # AWS
     aws_access_key_id: str = ""
     aws_secret_access_key: str = ""
     aws_s3_bucket: str = "hiremind-media"
     aws_region: str = "ap-south-1"
+
+    # Email / SMTP
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    email_from: str = "noreply@hiremind.ai"
+
+    # Google OAuth
+    google_client_id: str = ""
+    google_client_secret: str = ""
 
     # App
     frontend_url: str = "http://localhost:3000"

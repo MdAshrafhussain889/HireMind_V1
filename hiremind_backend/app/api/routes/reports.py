@@ -78,7 +78,7 @@ def _generate_pdf(attempt: AssessmentAttempt, db: Session) -> bytes:
     # Title
     title_style = ParagraphStyle("title", fontSize=22, textColor=accent,
                                   spaceAfter=6, fontName="Helvetica-Bold")
-    elements.append(Paragraph("SmartSkale HireMind AI — Candidate Report", title_style))
+    elements.append(Paragraph("HireMind AI — Candidate Report", title_style))
     elements.append(Spacer(1, 0.4*cm))
 
     candidate = db.query(User).filter(User.id == attempt.candidate_id).first()
@@ -118,11 +118,12 @@ def _generate_pdf(attempt: AssessmentAttempt, db: Session) -> bytes:
         elements.append(Paragraph("AI Evaluation Summary", h2))
         elements.append(Paragraph(report.get("summary", ""), body))
 
-        elements.append(Paragraph("Recommendation", h2))
-        rec = report.get("recommendation", "N/A").replace("_", " ").upper()
-        elements.append(Paragraph(rec, ParagraphStyle("rec", fontSize=14,
+        elements.append(Paragraph("Result", h2))
+        res = report.get("result", "N/A")
+        res_color = accent if res == "PASS" else HexColor("#ff4e6a")
+        elements.append(Paragraph(res, ParagraphStyle("rec", fontSize=14,
                                                        fontName="Helvetica-Bold",
-                                                       textColor=accent)))
+                                                       textColor=res_color)))
 
         if report.get("strengths"):
             elements.append(Paragraph("Strengths", h2))
