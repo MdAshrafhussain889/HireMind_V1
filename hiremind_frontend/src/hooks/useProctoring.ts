@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { ensureModelsLoaded, detectFaces } from "@/lib/fallbackFaceDetection";
 
 type FaceDetectorCtor = new (options?: {
   fastMode?: boolean;
@@ -196,27 +197,58 @@ export function useProctoring(
           }
         }
 
-        const detector = window.FaceDetector
-          ? new window.FaceDetector({ fastMode: true, maxDetectedFaces: 3 })
-          : null;
+        let nativeDetector: {
+          detect(source: HTMLVideoElement | HTMLCanvasElement): Promise<{
+            boundingBox?: DOMRectReadOnly;
+            landmarks?: { type?: string; locations?: { x: number; y: number }[] }[];
+          }[]>;
+        } | null = null;
+        try {
+          nativeDetector = window.FaceDetector
+            ? new window.FaceDetector({ fastMode: true, maxDetectedFaces: 3 })
+            : null;
+        } catch {
+          nativeDetector = null;
+        }
+
+        let detectorReady = Boolean(nativeDetector);
+        let useFallback = false;
+
+        if (!nativeDetector) {
+          const loaded = await ensureModelsLoaded();
+          if (loaded) {
+            detectorReady = true;
+            useFallback = true;
+          }
+        }
 
         setState((prev) => derive({
           ...prev,
           cameraReady: true,
-          detectorReady: Boolean(detector),
-          error: detector ? null : "Face detection is not supported in this browser.",
+          detectorReady,
+          error: detectorReady ? null : "Face detection is not supported in this browser.",
         }));
 
         cameraRetryCount = 0;
 
-        if (detector) {
-          scanTimer = setInterval(async () => {
+        if (detectorReady) {
+          const scanFn = async () => {
             const video = videoRef.current;
             if (!video || video.readyState < 2) return;
             try {
-              const faces = await detector.detect(video);
-              const faceCount = faces.length;
-              const landmarks = faces[0]?.landmarks ?? [];
+              let faceCount = 0;
+              let landmarks: { type?: string; locations: { x: number; y: number }[] }[] = [];
+
+              if (useFallback) {
+                const fallbackFaces = await detectFaces(video);
+                faceCount = fallbackFaces.length;
+                landmarks = fallbackFaces[0]?.landmarks ?? [];
+              } else if (nativeDetector) {
+                const nativeFaces = await nativeDetector.detect(video);
+                faceCount = nativeFaces.length;
+                landmarks = (nativeFaces[0]?.landmarks ?? []) as { type?: string; locations: { x: number; y: number }[] }[];
+              }
+
               const hasEyeLandmark = landmarks.some((item) =>
                 String(item.type ?? "").toLowerCase().includes("eye"),
               );
@@ -241,7 +273,9 @@ export function useProctoring(
                 error: "Face detector stopped responding.",
               }));
             }
-          }, FACE_SCAN_INTERVAL);
+          };
+
+          scanTimer = setInterval(scanFn, FACE_SCAN_INTERVAL);
         }
 
         snapshotTimer = setInterval(() => {
@@ -301,6 +335,7 @@ export function useProctoring(
         safeLog("fullscreen_exit", { signal: "fullscreen", exit_count: count });
 
         if (!cancelled) {
+          if (fullscreenRelockTimer) clearTimeout(fullscreenRelockTimer);
           fullscreenRelockTimer = setTimeout(() => {
             requestFullscreenSafe();
             if (count >= 3) {
@@ -391,7 +426,6 @@ export function useProctoring(
     window.addEventListener("resize", checkDevTools);
     devtoolsTimer = setInterval(checkDevTools, DEVTOOLS_CHECK_INTERVAL);
 
-    requestFullscreenSafe();
     startCamera();
 
     return () => {
@@ -421,5 +455,5 @@ export function useProctoring(
     };
   }, [attemptId, enabled, logEvent, token, requestFullscreenSafe]);
 
-  return { videoRef, state };
+  return { videoRef, state, requestFullscreen: requestFullscreenSafe };
 }

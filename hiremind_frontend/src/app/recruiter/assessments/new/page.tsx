@@ -119,6 +119,7 @@ export default function NewAssessmentPage() {
   const [endDate, setEndDate] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [genProgress, setGenProgress] = useState<{ type: string; count: number; status: "pending" | "generating" | "done" | "failed" }[]>([]);
 
   const [assessmentId, setAssessmentId] = useState<string | null>(null);
   const [previewQuestions, setPreviewQuestions] = useState<Question[]>([]);
@@ -162,6 +163,19 @@ export default function NewAssessmentPage() {
     setError("");
     setLoading(true);
     setStep("generating");
+
+    // Init progress
+    const countsFiltered = Object.fromEntries(
+      Object.entries(questionCounts).filter(([key]) => types.includes(key)),
+    );
+    setGenProgress(
+      types.map((t) => ({
+        type: t,
+        count: Number(countsFiltered[t]) || 0,
+        status: "pending" as const,
+      })),
+    );
+
     try {
       const cutoffEntries = Object.entries(sectionCutoffs).filter(([, v]) => v > 0 && v <= 100);
       const section_cutoffs = cutoffEntries.length > 0 ? Object.fromEntries(cutoffEntries) : undefined;
@@ -189,11 +203,12 @@ export default function NewAssessmentPage() {
       });
       setAssessmentId(assessment.id);
 
-      const countsFiltered = Object.fromEntries(
-        Object.entries(questionCounts).filter(([key]) => types.includes(key)),
-      );
       const diffsFiltered = Object.fromEntries(
         Object.entries(difficulties).filter(([key]) => types.includes(key)),
+      );
+
+      setGenProgress((prev) =>
+        prev.map((p) => ({ ...p, status: "generating" as const })),
       );
 
       const result = await api.generateQuestions(token, {
@@ -205,7 +220,7 @@ export default function NewAssessmentPage() {
         counts: countsFiltered,
         job_description: jobDescription,
         experience_level: experienceLevel,
-      });
+      }, assessment.id);
 
       const questions: Question[] = (result.questions ?? []).map((q: any, i: number) => ({
         id: q.id ?? `preview-${i}`,
@@ -218,16 +233,74 @@ export default function NewAssessmentPage() {
         points: q.points ?? 10,
         order: i,
       }));
+
+      setGenProgress((prev) =>
+        prev.map((p) => ({
+          ...p,
+          status: (result.missing ?? []).some((m: string) => m.startsWith(p.type))
+            ? ("failed" as const)
+            : ("done" as const),
+        })),
+      );
+
+      if (result.partial && result.missing?.length) {
+        setError(
+          `Only ${result.generated} of ${selectedQuestionCount} questions generated. Missing: ${result.missing.join("; ")}. Please check your API credits and try again.`,
+        );
+        setPreviewQuestions(questions);
+        return;
+      }
+
       setPreviewQuestions(questions);
       setStep("preview");
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : "";
-      if (msg.includes("429") || msg.includes("insufficient_quota")) {
-        setError("AI question generation failed: OpenAI API quota exceeded. Please check your billing plan.");
+      if (msg.includes("429") || msg.includes("insufficient_quota") || msg.includes("402")) {
+        setError("AI question generation failed: API quota/credits exhausted. Please check your Groq API key and credits.");
       } else {
         setError(msg || "Failed to create assessment");
       }
       setStep("form");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleCreateManual() {
+    if (types.length === 0) { setError("Select at least one question type"); return; }
+
+    setError("");
+    setLoading(true);
+    try {
+      const cutoffEntries = Object.entries(sectionCutoffs).filter(([, v]) => v > 0 && v <= 100);
+      const section_cutoffs = cutoffEntries.length > 0 ? Object.fromEntries(cutoffEntries) : undefined;
+
+      const assessment = await api.createAssessment(token, {
+        title,
+        role,
+        types,
+        duration_minutes: duration,
+        proctoring,
+        adaptive: false,
+        pass_score: passScore,
+        start_date: startDate || undefined,
+        end_date: endDate || undefined,
+        section_cutoffs,
+        proctoring_options: {
+          webcamMonitoring: proctoring,
+          tabSwitchDetection: proctoring,
+          fullscreenEnforce: proctoring,
+          multipleFaceDetection: false,
+          blockCopyPaste: proctoring,
+          blockRightClick: proctoring,
+          aiChatDetection: proctoring,
+        },
+      });
+      setAssessmentId(assessment.id);
+      setPreviewQuestions([]);
+      setStep("preview");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to create assessment");
     } finally {
       setLoading(false);
     }
@@ -319,12 +392,36 @@ export default function NewAssessmentPage() {
   // ── Render ──────────────────────────────────────────────────────────────────
 
   if (step === "generating") {
+    const typeLabel: Record<string, string> = {
+      mcq: "Multiple Choice",
+      coding: "Coding",
+      sql: "SQL",
+      aptitude: "Aptitude",
+    };
     return (
       <div className="mx-auto max-w-4xl px-4 sm:px-6">
         <Link href="/recruiter" className="text-sm text-muted hover:text-accent">← Back</Link>
-        <div className="card-panel mt-6 flex flex-col items-center gap-4 py-12">
-          <Spinner />
-          <p className="text-muted">Creating assessment and generating questions with AI...</p>
+        <div className="card-panel mt-6 flex flex-col gap-4 py-8">
+          <div className="flex items-center gap-3">
+            <Spinner />
+            <p className="text-sm font-semibold">Generating questions with AI...</p>
+          </div>
+          <div className="space-y-2 pl-2">
+            {genProgress.map((p) => (
+              <div key={p.type} className="flex items-center gap-2 text-sm">
+                {p.status === "done" && <span className="text-green-500">✓</span>}
+                {p.status === "failed" && <span className="text-red-500">✗</span>}
+                {(p.status === "pending" || p.status === "generating") && <span className="text-muted">◌</span>}
+                <span className={p.status === "failed" ? "text-red-500" : ""}>
+                  {typeLabel[p.type] ?? p.type} ({p.count})
+                </span>
+                {p.status === "generating" && <span className="text-xs text-muted animate-pulse">generating...</span>}
+                {p.status === "done" && <span className="text-xs text-green-500">done</span>}
+                {p.status === "failed" && <span className="text-xs text-red-500">failed (retried)</span>}
+              </div>
+            ))}
+          </div>
+          {error && <p className="text-sm text-gold">{error}</p>}
         </div>
       </div>
     );
@@ -352,7 +449,7 @@ export default function NewAssessmentPage() {
         <div className="mt-4 flex items-center justify-between">
           <div>
             <h1 className="font-sans text-2xl font-extrabold">Review Questions</h1>
-            <p className="mt-1 text-sm text-muted">{previewQuestions.length} questions generated for "{title}"</p>
+            <p className="mt-1 text-sm text-muted">{previewQuestions.length} question{previewQuestions.length !== 1 ? "s" : ""} for "{title}"</p>
           </div>
           <div className="flex gap-2">
             <button type="button" className="btn-secondary" onClick={() => { setStep("form"); setError(""); }}>
@@ -362,6 +459,12 @@ export default function NewAssessmentPage() {
         </div>
 
         {error && <p className="mt-4 text-sm text-red">{error}</p>}
+
+        {previewQuestions.length === 0 && (
+          <div className="card-panel mt-6 py-8 text-center">
+            <p className="text-muted">No questions yet. Click <strong>+ Add Manual Question</strong> below to start adding questions.</p>
+          </div>
+        )}
 
         {Object.entries(grouped).map(([type, questions]) => (
           <section key={type} className="card-panel mt-6">
@@ -572,6 +675,9 @@ export default function NewAssessmentPage() {
             {error && <p className="text-sm text-red">{error}</p>}
             <button type="submit" className="btn-primary inline-flex items-center gap-2" disabled={loading}>
               {loading ? <><Spinner /> Creating...</> : "Generate Questions"}
+            </button>
+            <button type="button" className="btn-secondary" disabled={loading} onClick={handleCreateManual}>
+              Add Questions Manually
             </button>
           </div>
         </div>

@@ -1,5 +1,5 @@
 """
-AI Service — wraps the official OpenAI API for:
+AI Service — wraps the Groq API (OpenAI-compatible) for:
   1. Question generation
   2. Candidate evaluation / scoring
 """
@@ -17,16 +17,55 @@ settings = get_settings()
 def _client() -> OpenAI:
     import httpx
     return OpenAI(
-        api_key=settings.openai_api_key,
+        api_key=settings.groq_api_key,
+        base_url="https://api.groq.com/openai/v1",
+        default_headers={},
         timeout=httpx.Timeout(30.0, connect=10.0),
     )
 
 
+def _extract_json(raw: str) -> any:
+    """Parse JSON from model response, handling markdown wrapping and stray text."""
+    raw = raw.strip()
+    # Try direct parse first
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    # Try extracting from markdown code blocks
+    m = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", raw, re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(1).strip())
+        except json.JSONDecodeError:
+            pass
+    # Try finding first { or [ and last } or ]
+    for open_char, close_char in [("{", "}"), ("[", "]")]:
+        start = raw.find(open_char)
+        if start == -1:
+            continue
+        end = raw.rfind(close_char)
+        if end > start:
+            try:
+                return json.loads(raw[start:end + 1])
+            except json.JSONDecodeError:
+                pass
+    raise json.JSONDecodeError(f"Could not extract JSON from response", raw, 0)
+
+
 # ── Question Generation ───────────────────────────────────────────────────────
 
-QUESTION_GEN_SYSTEM = """You are an expert technical interviewer at a top tech company.
-Generate high-quality assessment questions in strict JSON format only.
-No markdown, no extra text, no numbering like (Question 1) in the prompt — pure JSON array."""
+QUESTION_GEN_SYSTEM = """You are an expert technical interviewer. Generate questions as a JSON array. Return ONLY valid JSON — no markdown, no code fences, no extra text, no numbering."""
+
+QUESTION_GEN_SYSTEM_MCQ = """You are an expert test maker. Generate questions as a JSON array.
+Every object MUST have ALL of these fields: type, difficulty, prompt, options (EXACTLY 4 strings), correct_answer (0-3), points.
+NEVER omit options or correct_answer. NEVER return fewer than 4 options. Return ONLY valid JSON — no markdown, no code fences, no extra text."""
+
+QUESTION_GEN_SYSTEM_APTITUDE = """You are a placement aptitude test creator for companies like TCS, Infosys, Wipro, Accenture, Amazon, and Microsoft.
+Generate ONLY placement aptitude questions — NEVER technical or programming questions.
+Every question MUST be from: Quantitative Aptitude, Logical Reasoning, or Verbal Ability.
+Every object MUST have ALL of these fields: type, difficulty, prompt, options (EXACTLY 4 strings), correct_answer (0-3), explanation, points.
+NEVER use technical/technology topics. NEVER omit options. Return ONLY valid JSON — no markdown, no code fences, no extra text."""
 
 QUESTION_GEN_TEMPLATE = """Generate {count} {type} questions for a {role} role.
 Skills required: {skills}
@@ -44,6 +83,26 @@ Return a JSON array of objects. Each object must have:
 For coding questions, write a clear problem statement with input/output format.
 For SQL questions, include the table schema in the prompt.
 For MCQ, all 4 options must be plausible."""
+
+QUESTION_GEN_TEMPLATE_MCQ = """Generate {count} multiple-choice questions for a {role} role.
+Skills: {skills}
+Difficulty: {difficulty}
+
+Return a JSON array. Each object MUST have these EXACT fields — do NOT skip any:
+  "type": "mcq",
+  "difficulty": "{difficulty}",
+  "prompt": <question text>,
+  "options": [<4 distinct strings>, <option B>, <option C>, <option D>],
+  "correct_answer": <integer 0, 1, 2, or 3>,
+  "test_cases": null,
+  "points": <10-30>
+
+CRITICAL RULES:
+- "options" MUST be an array of exactly 4 non-empty strings.
+- "correct_answer" MUST be 0, 1, 2, or 3 (the index of the correct option).
+- Every question MUST include ALL fields listed above.
+- Do NOT generate coding, SQL, or programming problems — only conceptual multiple-choice.
+- Return ONLY the JSON array — no other text."""
 
 QUESTION_GEN_TEMPLATE_CODING = """Generate {count} coding questions for a {role} role.
 Skills required: {skills}
@@ -65,18 +124,68 @@ For coding questions:
 - Do not require stdin/stdout parsing.
 - Prefer easy topics such as strings, lists, dictionaries, math, sorting, and validation."""
 
-# A more constrained template for aptitude questions (quant, logical, verbal)
-QUESTION_GEN_TEMPLATE_APTITUDE = """Generate {count} aptitude questions (quantitative, logical reasoning, or verbal) suitable for placement tests.
-Produce only non-coding multiple-choice questions (MCQ) with exactly 4 options. Do NOT generate programming or coding problems.
-For each question return an object with these fields only:
-- "type": "aptitude"
-- "difficulty": "{difficulty}"
-- "prompt": <question text — do not include numbering like (Question 1)>
-- "options": <array of 4 strings>  # four plausible answer choices
-- "correct_answer": <index 0-3>   # index into options array
-- "points": <integer 5-25>
+QUESTION_GEN_TEMPLATE_APTITUDE = """You are an aptitude test creator for placement exams (TCS, Infosys, Accenture, Wipro, Amazon, etc.).
+Generate {count} aptitude questions at {difficulty} difficulty level.
 
-Return a JSON array of objects only."""
+Choose topics ONLY from these categories — NO technical topics:
+
+QUANTITATIVE APTITUDE:
+  - Percentages, Profit & Loss, Time & Work
+  - Time Speed & Distance, Ratio & Proportion
+  - Probability, Averages, Ages
+  - Mixtures & Alligations, Number Series
+
+LOGICAL REASONING:
+  - Blood Relations, Seating Arrangement
+  - Coding-Decoding, Direction Sense
+  - Syllogisms, Logical Puzzles
+
+VERBAL ABILITY:
+  - Synonyms, Antonyms, Analogies
+  - Sentence Correction, Vocabulary
+  - Reading Comprehension
+
+FORBIDDEN — NEVER generate questions about:
+  AI, GenAI, LLM, Prompt Engineering, RAG
+  Python, Java, React, SQL, Docker, API
+  Machine Learning, Deep Learning, Neural Networks
+  Any programming, software, or technology topic
+
+Return a JSON array. Each object MUST have these EXACT fields:
+{{
+  "type": "aptitude",
+  "difficulty": "{difficulty}",
+  "prompt": "<question text>",
+  "options": ["<option A>", "<option B>", "<option C>", "<option D>"],
+  "correct_answer": <0, 1, 2, or 3>,
+  "explanation": "<step-by-step solution>",
+  "points": 10
+}}
+
+CRITICAL RULES:
+- "options" MUST be exactly 4 non-empty strings.
+- "correct_answer" MUST be 0, 1, 2, or 3.
+- "explanation" MUST explain how to solve the problem.
+- NEVER use technical/technology topics listed above.
+- Do NOT generate programming, coding, or computer science questions.
+- Return ONLY the JSON array — no other text."""
+
+
+TECH_KEYWORDS = re.compile(
+    r"\b(AI|GenAI|LLM|Prompt Engineering|RAG|Python|Java|JavaScript|TypeScript|React|Vue|Angular|SQL|NoSQL|Docker|Kubernetes|API|REST|GraphQL|Machine Learning|Deep Learning|Neural Network|TensorFlow|PyTorch|Node\.?js|Express|FastAPI|Django|Flask|CSS|HTML|AWS|GCP|Azure|CI/CD|Git|Agile|Scrum)\b",
+    flags=re.IGNORECASE,
+)
+
+APTITUDE_TOPICS = re.compile(
+    r"\b(percentage|profit|loss|time|work|speed|distance|ratio|proportion|probability|average|age|mixture|number series|blood relation|seating arrangement|coding decoding|direction sense|syllogism|puzzle|synonym|antonym|analogy|sentence correction|vocabulary|reading comprehension|train|boat|stream|interest|discount|permutation|combination|clock|calendar)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_technical_aptitude(item: dict) -> bool:
+    """Check if an aptitude question contains forbidden technical keywords."""
+    text = " ".join(str(v) for v in [item.get("prompt",""), item.get("options",[]) or [], str(item.get("correct_answer",""))])
+    return bool(TECH_KEYWORDS.search(text))
 
 
 def _looks_like_sql_question(prompt: str) -> bool:
@@ -199,6 +308,13 @@ def generate_questions(
             skills=", ".join(skills),
             difficulty=difficulty,
         )
+    elif question_type == "mcq":
+        prompt = QUESTION_GEN_TEMPLATE_MCQ.format(
+            count=count,
+            role=role,
+            skills=", ".join(skills),
+            difficulty=difficulty,
+        )
     else:
         prompt = QUESTION_GEN_TEMPLATE.format(
             count=count,
@@ -220,20 +336,21 @@ def generate_questions(
         client = _client()
         logger.info("AI_SERVICE: Calling OpenAI for type=%s count=%d (elapsed=%.2fs)", question_type, count, _time.perf_counter() - start)
         _api_start = _time.perf_counter()
+        system = QUESTION_GEN_SYSTEM_APTITUDE if question_type == "aptitude" else (QUESTION_GEN_SYSTEM_MCQ if question_type == "mcq" else QUESTION_GEN_SYSTEM)
         response = client.chat.completions.create(
-            model=settings.openai_model,
+            model=settings.groq_model,
             messages=[
-                {"role": "system", "content": QUESTION_GEN_SYSTEM},
+                {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.7,
             max_tokens=3000,
-            response_format={"type": "json_object"},
         )
         _api_elapsed = _time.perf_counter() - _api_start
-        logger.info("AI_SERVICE: OpenAI response received after %.2fs", _api_elapsed)
-        raw = response.choices[0].message.content
-        data = json.loads(raw)
+        raw = response.choices[0].message.content or "{}"
+        logger.info("AI_SERVICE: OpenAI response received after %.2fs (len=%d)", _api_elapsed, len(raw))
+        logger.info("AI_SERVICE: raw response (first 800) type=%s: %s", question_type, raw[:800])
+        data = _extract_json(raw)
         # GPT-4o with json_object may wrap in a key
         if isinstance(data, dict):
             for key in ("questions", "items", "data"):
@@ -243,10 +360,23 @@ def generate_questions(
             else:
                 data = list(data.values())[0] if data else []
         elapsed = _time.perf_counter() - start
-        logger.info("AI generate_questions: type=%s count=%s elapsed=%.2fs", question_type, count, elapsed)
+        logger.info("AI generate_questions: type=%s count=%s elapsed=%.2fs raw_items=%d", question_type, count, elapsed, len(data) if isinstance(data, list) else -1)
 
         if not isinstance(data, list):
+            logger.warning("AI_SERVICE: parsed data is not a list for type=%s, got %s", question_type, type(data).__name__)
             data = []
+
+        # If data is a string (e.g. free model returned a plain JSON string literal), treat as invalid
+        if isinstance(data, str):
+            logger.warning("AI_SERVICE: model returned string instead of array for type=%s data=%.200s", question_type, data)
+            data = []
+
+        # Log pre-fixup state
+        if data:
+            for i, item in enumerate(data):
+                opts = item.get("options")
+                ca = item.get("correct_answer")
+                logger.debug("AI_SERVICE: pre-fixup item[%d] prompt=%.50s options=%s ca=%s", i, item.get("prompt",""), f"list({len(opts)})" if isinstance(opts, list) else type(opts).__name__, ca)
 
         # Post-process: strip any numbering like (Question 1) from prompts
         if isinstance(data, list):
@@ -255,15 +385,14 @@ def generate_questions(
                 prompt = re.sub(r'\s*\(Question\s*\d+\)', '', prompt).strip()
                 item["prompt"] = prompt
 
-        # Post-process: ensure aptitude items always have 4 options (some models may return short-answer by mistake)
-        if question_type == "aptitude" and isinstance(data, list):
+        # Post-process: ensure aptitude/mcq items always have 4 options — drop incomplete items
+        if question_type in ("aptitude", "mcq") and isinstance(data, list):
+            before = len(data)
             fixed = []
             for item in data:
                 try:
                     opts = item.get("options")
                     ca = item.get("correct_answer")
-
-                    # Normalize correct_answer to int if it's a string digit
                     ca_int = None
                     if isinstance(ca, int):
                         ca_int = ca
@@ -272,41 +401,19 @@ def generate_questions(
                             ca_int = int(ca)
                         except (ValueError, TypeError):
                             pass
-
-                    # valid if options is list of 4 and correct_answer is 0-3
                     if isinstance(opts, list) and len(opts) == 4 and ca_int is not None and 0 <= ca_int <= 3:
                         item["correct_answer"] = ca_int
-                        fixed.append(item)
-                        continue
-
-                    # otherwise try to preserve original options and just fix the index
-                    if isinstance(opts, list) and len(opts) >= 2:
-                        if ca_int is not None and 0 <= ca_int < len(opts):
-                            item["correct_answer"] = ca_int
-                            # ensure exactly 4 options
-                            while len(opts) < 4:
-                                opts.append(f"Option {len(opts) + 1}")
-                            item["options"] = opts[:4]
-                            fixed.append(item)
+                        if question_type == "aptitude" and _is_technical_aptitude(item):
+                            logger.warning("AI_SERVICE: dropping aptitude item with technical content — prompt=%.60s", item.get("prompt","")[:60])
                             continue
-
-                    # last resort: build placeholders
-                    correct_text = None
-                    if ca_int is not None and isinstance(opts, list) and opts:
-                        correct_text = opts[ca_int] if 0 <= ca_int < len(opts) else None
-                    if correct_text is None and isinstance(ca, str):
-                        correct_text = ca
-                    if not correct_text:
-                        correct_text = "Answer"
-
-                    distractors = [f"{correct_text} (not A)", f"{correct_text} (not B)", f"{correct_text} (not C)"]
-                    new_opts = [correct_text] + distractors
-                    item["options"] = new_opts[:4]
-                    item["correct_answer"] = 0
-                    fixed.append(item)
+                        fixed.append(item)
+                    else:
+                        logger.warning("AI_SERVICE: dropping incomplete %s item — opts=%s ca=%s prompt=%.60s", question_type, type(opts).__name__ if not isinstance(opts, list) else f"list({len(opts)})", ca, item.get("prompt",""))
                 except Exception:
-                    fixed.append(item)
+                    pass
+            dropped = before - len(fixed)
             data = fixed
+            logger.info("AI_SERVICE: fixup type=%s before=%d after=%d dropped=%d", question_type, before, len(data), dropped)
 
         normalized = [
             _normalize_generated_question(item, question_type, difficulty)
@@ -314,6 +421,11 @@ def generate_questions(
             if isinstance(item, dict)
         ]
         normalized = [item for item in normalized if item.get("type") == question_type]
+
+        # Log final state
+        for i, item in enumerate(normalized):
+            opts = item.get("options")
+            logger.info("AI_SERVICE: returning item[%d] type=%s prompt=%.50s options=%s ca=%s", i, item.get("type"), item.get("prompt",""), f"list({len(opts)})" if isinstance(opts, list) else type(opts).__name__, item.get("correct_answer"))
 
         return normalized if isinstance(normalized, list) else []
     except Exception as e:
@@ -325,7 +437,7 @@ def generate_questions(
 
 VERIFY_SYSTEM = """You are a precise answer verifier. Check each question's correct answer.
 If the answer is wrong, provide the correct index. If correct, confirm it.
-Respond ONLY with a JSON object — no markdown, no extra text."""
+Return ONLY valid JSON — no markdown, no code fences, no extra text."""
 
 VERIFY_TEMPLATE = """Verify the correct answers for these multiple-choice questions.
 For each question, solve the problem step by step, then check if the stored correct_answer index matches.
@@ -362,7 +474,7 @@ def _parse_questions_for_verification(questions: list[dict]) -> str:
 
 
 def verify_answers(questions: list[dict]) -> list[dict]:
-    """Verify MCQ/aptitude answers using the configured OpenAI model."""
+    """Verify MCQ/aptitude answers using the configured Groq model."""
     mcq_like = [q for q in questions if q.get("type") in ("mcq", "aptitude")]
     if not mcq_like:
         return questions
@@ -373,17 +485,16 @@ def verify_answers(questions: list[dict]) -> list[dict]:
     try:
         client = _client()
         response = client.chat.completions.create(
-            model=settings.openai_model,
+            model=settings.groq_model,
             messages=[
                 {"role": "system", "content": VERIFY_SYSTEM},
                 {"role": "user", "content": VERIFY_TEMPLATE.format(questions=question_text)},
             ],
             temperature=0.1,
             max_tokens=2000,
-            response_format={"type": "json_object"},
         )
-        raw = response.choices[0].message.content
-        result = json.loads(raw)
+        raw = response.choices[0].message.content or "{}"
+        result = _extract_json(raw)
         results = result.get("results", [])
         for r in results:
             idx = r.get("index")
@@ -409,7 +520,7 @@ def verify_answers(questions: list[dict]) -> list[dict]:
 
 EVAL_SYSTEM = """You are a fair, expert technical evaluator.
 Evaluate candidate submissions objectively.
-Respond ONLY with a JSON object — no markdown, no extra text."""
+Return ONLY valid JSON — no markdown, no code fences, no extra text."""
 
 EVAL_TEMPLATE = """Evaluate the following candidate assessment submission.
 
@@ -448,7 +559,7 @@ def evaluate_candidate(
     proctoring_data: Optional[dict] = None,
 ) -> dict:
     """
-    Call the configured OpenAI model to evaluate a candidate's full submission.
+    Call the configured Groq model to evaluate a candidate's full submission.
     Returns structured evaluation dict.
     """
     code_block = "\n\n".join(
@@ -477,18 +588,17 @@ def evaluate_candidate(
     try:
         client = _client()
         response = client.chat.completions.create(
-            model=settings.openai_model,
+            model=settings.groq_model,
             messages=[
                 {"role": "system", "content": EVAL_SYSTEM},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.2,
-            max_tokens=2000,
-            response_format={"type": "json_object"},
+            max_tokens=3000,
         )
-        raw = response.choices[0].message.content
+        raw = response.choices[0].message.content or "{}"
         try:
-            return json.loads(raw)
+            return _extract_json(raw)
         except json.JSONDecodeError:
             logger.error("AI returned malformed JSON: %s", raw[:500])
             return {

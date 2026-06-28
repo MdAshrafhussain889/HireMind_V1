@@ -11,6 +11,18 @@ import type {
 } from "@/types";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
+const FETCH_TIMEOUT = 45000;
+
+async function fetchWithTimeout(url: string, options: RequestInit = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function apiUrl(path = "") {
   return `${API_URL}${path}`;
@@ -23,7 +35,6 @@ export function wsUrl(path: string) {
 
 const ERROR_MAP: Record<string, string> = {
   "502": "The server is temporarily unavailable. Please try again.",
-  "401": "Your session has expired. Please log in again.",
   "409": "This resource already exists.",
   "429": "Too many requests. Please wait a moment.",
 };
@@ -41,6 +52,19 @@ export function humanError(error: ApiError): string {
   return ERROR_MAP[String(error.status)] ?? error.message;
 }
 
+let _refreshPromise: Promise<boolean> | null = null;
+
+async function refreshToken(): Promise<boolean> {
+  if (_refreshPromise) return _refreshPromise;
+  const { useAuthStore } = await import("@/store/auth");
+  _refreshPromise = useAuthStore.getState().refreshAuth();
+  try {
+    return await _refreshPromise;
+  } finally {
+    _refreshPromise = null;
+  }
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -55,10 +79,28 @@ async function request<T>(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_URL}${path}`, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(`${API_URL}${path}`, { ...options, headers });
+  } catch {
+    throw new ApiError(0, "Cannot reach server. Make sure the backend is running.");
+  }
+
+  if (res.status === 401 && token) {
+    const refreshed = await refreshToken();
+    if (refreshed) {
+      const { useAuthStore } = await import("@/store/auth");
+      const newToken = useAuthStore.getState().accessToken;
+      if (newToken) {
+          headers.Authorization = `Bearer ${newToken}`;
+        const retryRes = await fetchWithTimeout(`${API_URL}${path}`, { ...options, headers });
+        if (retryRes.ok) {
+          if (retryRes.status === 204) return undefined as T;
+          return retryRes.json() as Promise<T>;
+        }
+      }
+    }
+  }
 
   if (!res.ok) {
     let detail: unknown = res.statusText;
@@ -198,7 +240,7 @@ export const api = {
     assessmentId?: string,
   ) {
     const q = assessmentId ? `?assessment_id=${assessmentId}` : "";
-    return request<{ generated: number; questions?: unknown[] }>(
+    return request<{ generated: number; questions?: unknown[]; partial?: boolean; missing?: string[] }>(
       `/api/ai/generate-questions${q}`,
       { method: "POST", body: JSON.stringify(data) },
       token,
@@ -306,7 +348,7 @@ export const api = {
 
   getReport(token: string, candidateId: string, format: "json" | "pdf" = "json") {
     if (format === "pdf") {
-      return fetch(`${API_URL}/api/reports/${candidateId}?format=pdf`, {
+      return fetchWithTimeout(`${API_URL}/api/reports/${candidateId}?format=pdf`, {
         headers: { Authorization: `Bearer ${token}` },
       });
     }

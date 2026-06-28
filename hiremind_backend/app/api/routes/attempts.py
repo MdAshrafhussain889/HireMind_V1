@@ -1,6 +1,6 @@
 import logging
 from uuid import UUID
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from app.core.database import get_db
@@ -74,13 +74,13 @@ def start_attempt(
     if not assessment:
         raise HTTPException(status_code=404, detail="Active assessment not found")
 
-    today = date.today()
-    if assessment.start_date and today < assessment.start_date:
+    today_utc = datetime.now(timezone.utc).date()
+    if assessment.start_date and today_utc < assessment.start_date - timedelta(days=1):
         raise HTTPException(
             status_code=403,
             detail=f"This assessment is not yet open. It opens on {assessment.start_date}.",
         )
-    if assessment.end_date and today > assessment.end_date:
+    if assessment.end_date and today_utc > assessment.end_date + timedelta(days=1):
         raise HTTPException(
             status_code=403,
             detail=f"This assessment closed on {assessment.end_date} and is no longer available.",
@@ -176,7 +176,7 @@ def submit_attempt(
             per_question_results.append({
                 "question_id": str(sub.question_id),
                 "type": "coding",
-                "prompt": q.prompt[:200] if q else "N/A",
+                "prompt": q.prompt if q else "N/A",
                 "verdict": sub.verdict,
                 "passed_cases": sub.passed_cases,
                 "total_cases": sub.total_cases,
@@ -207,7 +207,7 @@ def submit_attempt(
             per_question_results.append({
                 "question_id": str(ans.question_id),
                 "type": q.type if q else "mcq",
-                "prompt": q.prompt[:200] if q else "N/A",
+                "prompt": q.prompt if q else "N/A",
                 "answer_index": ans.answer_index,
                 "is_correct": ans.is_correct,
                 "correct_index": correct_idx,

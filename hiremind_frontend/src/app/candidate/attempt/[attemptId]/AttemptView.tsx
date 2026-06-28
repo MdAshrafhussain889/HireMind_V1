@@ -1,7 +1,8 @@
 "use client";
 
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ProctoringState } from "@/hooks/useProctoring";
 import { CodeEditor } from "@/components/CodeEditor";
 import { LoadingSkeleton } from "@/components/LoadingSkeleton";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -9,6 +10,36 @@ import { useProctoring } from "@/hooks/useProctoring";
 import { api, ApiError } from "@/lib/api";
 import { useAuthStore } from "@/store/auth";
 import type { Assessment, CodeSubmission, CodeSubmitResult, Question } from "@/types";
+
+const ProctorPanel = memo(function ProctorPanel({
+  videoRef,
+  state,
+}: {
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  state: ProctoringState;
+}) {
+  return (
+    <div className="rounded-lg border border-border bg-surface p-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs uppercase tracking-wider text-muted">Proctoring</p>
+        <div className="flex items-center gap-2">
+          {state.audioLevel > 0.2 && <span className="text-xxs text-gold">Audio</span>}
+          <span className={`h-3 w-3 rounded-full ${state.proctoringActive ? "bg-green shadow-[0_0_8px_rgba(0,229,160,0.6)]" : "bg-red shadow-[0_0_8px_rgba(255,78,106,0.6)]"}`} />
+        </div>
+      </div>
+      <video ref={videoRef} muted playsInline className="mt-3 aspect-video w-full rounded border border-border bg-bg object-cover" />
+      <div className="mt-3 space-y-1 text-xs text-muted">
+        <p>Face: {state.faceCount === null ? "checking" : state.faceCount}</p>
+        <p>Detector: {state.detectorReady ? "active" : "fallback"}</p>
+        <p>Eye signal: {state.eyeSignal}</p>
+        {state.fullscreenExitCount > 0 && (
+          <p className="text-gold">Fullscreen exits: {state.fullscreenExitCount}{state.fullscreenExitCount >= 3 && " — flagged"}</p>
+        )}
+        {state.error && <p className="text-gold">{state.error}</p>}
+      </div>
+    </div>
+  );
+});
 
 const SAVE_INTERVAL_MS = 30_000;
 const FLAGGED_KEY = "smartskale_flagged_";
@@ -53,7 +84,9 @@ export default function AttemptView() {
   const dirtyRef = useRef(dirtyAnswers);
   dirtyRef.current = dirtyAnswers;
 
-  const { videoRef, state: proctorState } = useProctoring(
+  const [fullscreenEntered, setFullscreenEntered] = useState(false);
+
+  const { videoRef, state: proctorState, requestFullscreen } = useProctoring(
     assessment?.proctoring_enabled ?? false,
     attemptId,
     token,
@@ -332,6 +365,35 @@ export default function AttemptView() {
     );
   }
 
+  if (assessment?.proctoring_enabled && !fullscreenEntered) {
+    return (
+      <div className="flex min-h-[60vh] items-center justify-center">
+        <div className="card-panel mx-auto max-w-md text-center">
+          <h1 className="font-sans text-xl font-extrabold">{assessment?.title}</h1>
+          <p className="mt-2 text-sm text-muted">{assessment?.role}</p>
+          <div className="mt-6 rounded-lg border border-gold/30 bg-gold/5 p-4 text-left text-sm text-muted">
+            <p className="font-semibold text-gold">Proctored Assessment</p>
+            <ul className="mt-2 list-inside list-disc space-y-1 text-xs">
+              <li>This assessment uses fullscreen mode with webcam monitoring.</li>
+              <li>Exiting fullscreen multiple times may flag your attempt.</li>
+              <li>Ensure your camera is enabled and your face is visible.</li>
+            </ul>
+          </div>
+          <button
+            type="button"
+            className="btn-primary mt-6"
+            onClick={() => {
+              requestFullscreen();
+              setFullscreenEntered(true);
+            }}
+          >
+            Enter Fullscreen & Start
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="card-panel flex flex-wrap items-center justify-between gap-4">
@@ -403,39 +465,7 @@ export default function AttemptView() {
           </ul>
 
           {assessment?.proctoring_enabled && (
-            <div className="rounded-lg border border-border bg-surface p-3">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs uppercase tracking-wider text-muted">Proctoring</p>
-                <div className="flex items-center gap-2">
-                  {proctorState.audioLevel > 0.2 && (
-                    <span className="text-xxs text-gold">Audio</span>
-                  )}
-                  <span
-                    className={`h-3 w-3 rounded-full ${
-                      proctorState.proctoringActive ? "bg-green shadow-[0_0_8px_rgba(0,229,160,0.6)]" : "bg-red shadow-[0_0_8px_rgba(255,78,106,0.6)]"
-                    }`}
-                  />
-                </div>
-              </div>
-              <video
-                ref={videoRef}
-                muted
-                playsInline
-                className="mt-3 aspect-video w-full rounded border border-border bg-bg object-cover"
-              />
-              <div className="mt-3 space-y-1 text-xs text-muted">
-                <p>Face: {proctorState.faceCount === null ? "checking" : proctorState.faceCount}</p>
-                <p>Detector: {proctorState.detectorReady ? "active" : "fallback"}</p>
-                <p>Eye signal: {proctorState.eyeSignal}</p>
-                {proctorState.fullscreenExitCount > 0 && (
-                  <p className="text-gold">
-                    Fullscreen exits: {proctorState.fullscreenExitCount}
-                    {proctorState.fullscreenExitCount >= 3 && " — flagged"}
-                  </p>
-                )}
-                {proctorState.error && <p className="text-gold">{proctorState.error}</p>}
-              </div>
-            </div>
+            <ProctorPanel videoRef={videoRef} state={proctorState} />
           )}
         </aside>
 

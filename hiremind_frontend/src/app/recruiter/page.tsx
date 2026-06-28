@@ -1,18 +1,21 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { StatusBadge } from "@/components/StatusBadge";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { formatDate } from "@/lib/utils";
 import { useAuthStore } from "@/store/auth";
 import type { Assessment, RecruiterAttempt } from "@/types";
 
 export default function RecruiterDashboard() {
+  const router = useRouter();
   const token = useAuthStore((s) => s.accessToken)!;
   const [assessments, setAssessments] = useState<Assessment[]>([]);
   const [attempts, setAttempts] = useState<RecruiterAttempt[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [evaluatingId, setEvaluatingId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -26,12 +29,19 @@ export default function RecruiterDashboard() {
         ]);
         setAssessments(a);
         setAttempts(t);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setError("Session expired. Redirecting to login...");
+          setTimeout(() => { useAuthStore.getState().logout(); router.replace("/login"); }, 1500);
+        } else {
+          setError(err instanceof ApiError ? err.message : "Failed to load data");
+        }
       } finally {
         setLoading(false);
       }
     }
     load();
-  }, [token]);
+  }, [token, router]);
 
   async function deleteAssessment(id: string) {
     setDeleting(true);
@@ -58,8 +68,12 @@ export default function RecruiterDashboard() {
     }
   }
 
+  if (error) {
+    return <p className="text-center text-muted">{error}</p>;
+  }
+
   if (loading) {
-    return <p className="text-muted">Loading dashboard...</p>;
+    return <p className="text-center text-muted">Loading dashboard...</p>;
   }
 
   return (

@@ -156,6 +156,7 @@ class QuestionOut(BaseModel):
     difficulty: str
     prompt: str
     options: Optional[List[str]] = None
+    correct_answer: Optional[str] = None
     test_cases: Optional[List[dict]] = None
     points: int
     order: int

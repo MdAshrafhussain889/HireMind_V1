@@ -1,7 +1,7 @@
 from app.core.database import SessionLocal
 from app.models.user import (
     ProctorEvent, CandidateAnswer, CodeSubmission,
-    AssessmentAttempt, Question, Assessment, User
+    AssessmentAttempt, Question, Assessment, User, RefreshToken
 )
 
 def clear_all_data():
@@ -13,6 +13,7 @@ def clear_all_data():
         db.query(AssessmentAttempt).delete()
         db.query(Question).delete()
         db.query(Assessment).delete()
+        db.query(RefreshToken).delete()
         db.query(User).delete()
         db.commit()
         print("All user/sign data cleared successfully.")

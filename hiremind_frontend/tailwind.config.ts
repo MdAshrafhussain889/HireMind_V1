@@ -21,8 +21,8 @@ const config: Config = {
         muted: "#6b8299",
       },
       fontFamily: {
-        sans: ["var(--font-syne)", "system-ui", "sans-serif"],
-        mono: ["var(--font-dm-mono)", "monospace"],
+        sans: ["Syne", "system-ui", "sans-serif"],
+        mono: ["DM Mono", "monospace"],
       },
     },
   },

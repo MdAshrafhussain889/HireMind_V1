@@ -9,9 +9,9 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://hiremind:password@localhost:5432/hiremind"
     redis_url: str = "redis://localhost:6379/0"
 
-    # OpenAI
-    openai_api_key: str = ""
-    openai_model: str = "gpt-4o-mini"
+    # Groq (OpenAI-compatible API)
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.1-8b-instant"
 
     # Judge0
     # Free local Judge0: docker compose -f docker-compose.judge0.yml up -d

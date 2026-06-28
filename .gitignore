@@ -34,7 +34,7 @@ yarn-error.log*
 Thumbs.db
 
 # Media uploads (proctoring snapshots)
-media/proctor/*
+media/
 
 # Git backup
 .git_backup/

@@ -10,7 +10,7 @@ A full-stack technical assessment platform for recruiters and candidates with AI
 | Backend | **FastAPI** (Python) + **SQLAlchemy 2.0** ORM + **Alembic** migrations |
 | Database | **PostgreSQL** |
 | Cache/Queue | **Redis** |
-| AI | **OpenAI GPT-4o mini** (question generation, evaluation, adaptive difficulty) |
+| AI | **Groq (llama-3.1-8b-instant)** via OpenAI-compatible API (question generation, evaluation, adaptive difficulty) |
 | Code Runner | **Judge0 CE** (self-hosted via Docker, isolated sandbox) |
 | Auth | **JWT** (access + refresh tokens) + **Google OAuth** |
 | PDF | **ReportLab** |
@@ -40,7 +40,7 @@ SmartSkale/
 │   │   │   ├── websocket.py   # Live proctoring WebSocket stream
 │   │   │   └── admin.py       # Admin operations, recruiter approval
 │   │   └── services/
-│   │       ├── ai_service.py       # OpenAI integration (541 lines)
+│   │       ├── ai_service.py       # Groq/OpenAI-compatible integration (598 lines)
 │   │       └── judge0_service.py   # Judge0 code execution client (586 lines)
 │   ├── alembic/versions/     # 8 migration scripts
 │   ├── Dockerfile
@@ -59,7 +59,7 @@ SmartSkale/
 │   │   │   └── admin/                 # System admin panel
 │   │   ├── components/        # RouteGuard, CodeEditor, Navbar, StatusBadge
 │   │   ├── hooks/useProctoring.ts # Camera, face detection, devtools blocking
-│   │   ├── lib/api.ts         # Typed API client (431 lines)
+│   │   ├── lib/api.ts         # Typed API client with timeout + auto-refresh (462 lines)
 │   │   ├── store/auth.ts      # Zustand auth state
 │   │   └── types/index.ts     # Shared TypeScript interfaces
 │   ├── tailwind.config.ts
@@ -100,9 +100,14 @@ SmartSkale/
 
 ### AI Question Generation (`/api/ai/generate-questions`)
 - Parallelized generation across question types via `ThreadPoolExecutor`
-- Type-specific prompts (general, coding, aptitude)
-- Post-processing: type normalization, prompt cleanup, aptitude option fixing
-- Answer verification (GPT-4o re-checks MCQ correctness)
+- Type-specific prompts (general, coding, MCQ, aptitude) with dedicated system prompts
+- MCQ/Aptitude prompts enforce exactly 4 options + valid correct_answer (0-3)
+- Aptitude prompt lists allowed topics (Quant/Logical/Verbal) and forbids technical keywords (AI/ML/Programming)
+- Post-processing: type normalization, prompt cleanup, strict option validation
+- Incomplete questions (missing options/correct_answer) are **dropped**, not saved with placeholders
+- Technical keyword & duplicate detection before saving aptitude questions
+- `generate-questions` API response includes all fields (`options`, `correct_answer`, etc.)
+- Answer verification (AI re-checks MCQ/aptitude correctness)
 - Fallback to deterministic scoring if AI fails
 
 ### Code Execution (`/api/code/submit`)
@@ -120,7 +125,7 @@ SmartSkale/
 - **Recruiter view**: Live proctoring feed with event timeline and snapshots
 
 ### AI Evaluation (`/api/ai/evaluate`)
-- GPT-4o structured evaluation (technical score, code quality, behavioral, composite)
+- Groq structured evaluation (technical score, code quality, behavioral, composite)
 - Strengths, improvements, code feedback, risk flags, summary
 - Deterministic override: point-based scoring replaces AI composite
 - Section cutoff enforcement for per-type pass thresholds
@@ -178,7 +183,8 @@ Create `.env` (use `.env.example` as template):
 ```env
 DATABASE_URL=postgresql://hiremind:password@localhost:5432/hiremind
 JWT_SECRET=your-secret-key-min-32-chars
-OPENAI_API_KEY=sk-...
+GROQ_API_KEY=gsk_your-groq-api-key
+GROQ_MODEL=llama-3.1-8b-instant
 JUDGE0_API_URL=http://127.0.0.1:2358
 ```
 
@@ -194,7 +200,7 @@ uvicorn app.main:app --reload --port 8000
 ```powershell
 cd hiremind_frontend
 npm install
-npm run dev
+npm run dev    # auto-clears .next cache via predev script
 ```
 
 ### Docker (optional)
@@ -207,9 +213,21 @@ docker compose up -d
 docker compose -f docker-compose.judge0.yml up -d
 ```
 
-## Known Issues
+## Changelog (Recent Fixes)
 
-- `.gitignore` appears as binary (may need recreation)
+| Date | Change |
+|------|--------|
+| 2026-06-29 | **Switched AI provider**: OpenAI → OpenRouter → Groq (`llama-3.1-8b-instant`) |
+| 2026-06-29 | **Fixed frontend ERR_CONNECTION_REFUSED**: Replaced blocking `next/font/google` with non-blocking CSS `@import` (`font-display: swap`); added `predev` script to auto-clean `.next` cache |
+| 2026-06-29 | **Fixed MCQ/Aptitude generation**: Prompt templates now explicitly enforce exactly 4 options + valid `correct_answer` (0-3); incomplete questions are dropped (not saved with placeholders); dedicated aptitude prompt lists allowed topics & forbids technical keywords |
+| 2026-06-29 | **Fixed `generate-questions` API response**: Now includes `options`, `correct_answer`, `test_cases`, `points` (was only returning id/type/difficulty/prompt) |
+| 2026-06-29 | **Added `correct_answer` to `QuestionOut` schema**: Was missing from Pydantic response model |
+| 2026-06-29 | **Added fetch timeout** (45s) to frontend API client — prevents hanging when backend is unreachable |
+| 2026-06-29 | **Added 401 error handling** on recruiter dashboard — redirects to login with clear message instead of crashing |
+| 2026-06-29 | **Added technical keyword & duplicate validation** for aptitude questions before saving |
+| 2026-06-29 | **Switched model**: `mixtral-8x7b-32768` (decommissioned) → `llama-3.3-70b-versatile` → `llama-3.1-8b-instant` (faster, higher rate limits) |
+
+## Known Issues
 - Duplicate git repos in backend (`hiremind_backend/.git/` and `hiremind_backend/.git_backup/`)
 - CORS is fully permissive (`*`) — tighten for production
 - Dev-token auth bypass (`"dev-token"`) skips real auth in development
@@ -225,8 +243,8 @@ docker compose -f docker-compose.judge0.yml up -d
 |----------|---------|----------|
 | `DATABASE_URL` | `postgresql://hiremind:password@localhost:5432/hiremind` | Yes |
 | `JWT_SECRET` | `change-me-in-production` | Yes |
-| `OPENAI_API_KEY` | `""` | Yes (for AI features) |
-| `OPENAI_MODEL` | `gpt-4o-mini` | No |
+| `GROQ_API_KEY` | `""` | Yes (for AI features) |
+| `GROQ_MODEL` | `llama-3.1-8b-instant` | No |
 | `JUDGE0_API_URL` | `http://127.0.0.1:2358` | Yes (for code execution) |
 | `JUDGE0_API_KEY` | `""` | For RapidAPI |
 | `REDIS_URL` | `redis://localhost:6379/0` | No |

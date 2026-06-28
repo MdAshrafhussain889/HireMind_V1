@@ -77,16 +77,16 @@ def create_dev_user():
 
 @app.on_event("startup")
 def check_ai_configuration():
-    """Warn on startup if the OpenAI API configuration is missing or malformed."""
-    key = (settings.openai_api_key or "").strip()
+    """Warn on startup if the Groq API configuration is missing or malformed."""
+    key = (settings.groq_api_key or "").strip()
     if not key:
         logger.warning(
-            "OPENAI_API_KEY is not set. AI question generation and evaluation will fail."
+            "GROQ_API_KEY is not set. AI question generation and evaluation will fail."
         )
     elif len(key) < 20:
-        logger.warning("OPENAI_API_KEY looks too short. AI features may fail.")
-    if not (settings.openai_model or "").strip():
-        logger.warning("OPENAI_MODEL is empty. AI features will fail.")
+        logger.warning("GROQ_API_KEY looks too short. AI features may fail.")
+    if not (settings.groq_model or "").strip():
+        logger.warning("GROQ_MODEL is empty. AI features may fail.")
 
 
 @app.on_event("startup")

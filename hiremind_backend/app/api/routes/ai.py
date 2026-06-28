@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 import concurrent.futures
 import logging
+import re
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import get_current_user, require_role
@@ -11,6 +12,26 @@ from app.services import ai_service
 router = APIRouter(prefix="/api/ai", tags=["AI"])
 logger = logging.getLogger(__name__)
 
+MAX_RETRIES = 3
+
+
+def _generate_type(
+    role: str,
+    skills: list[str],
+    difficulty: str,
+    q_type: str,
+    count: int,
+    job_description: str | None,
+    experience_level: str | None,
+    attempt: int,
+) -> list[dict]:
+    """Generate one question type with logging. Returns list of question dicts or raises."""
+    logger.info("Generating type=%s count=%d attempt=%d/%d", q_type, count, attempt, MAX_RETRIES)
+    return ai_service.generate_questions(
+        role, skills, difficulty, q_type, count,
+        job_description, experience_level,
+    )
+
 
 @router.post("/generate-questions")
 def generate_questions(
@@ -20,16 +41,15 @@ def generate_questions(
     current_user=Depends(require_role("recruiter", "admin")),
 ):
     """
-    Generate questions via GPT-4o and optionally save them to an assessment.
+    Generate questions via AI and optionally save them to an assessment.
+    Retries failed sections up to MAX_RETRIES times.
+    Validates expected vs actual counts before saving.
     """
     import time as _time
     _route_start = _time.perf_counter()
     logger.info("=== GENERATE QUESTIONS ENTERED ===")
     logger.info("assessment_id=%s types=%s counts=%s", assessment_id, payload.types, payload.counts)
-    all_questions = []
-    # Parallelize generation across requested question types to reduce wall-clock latency.
-    # Use per-type counts if provided in `payload.counts`, otherwise fallback to `payload.count`.
-    # sanitize counts: only honor counts for requested types and coerce to ints
+
     raw_counts = payload.counts or {}
     counts_map: dict = {}
     for k, v in (raw_counts.items() if isinstance(raw_counts, dict) else []):
@@ -38,132 +58,193 @@ def generate_questions(
                 iv = int(v)
             except Exception:
                 continue
-            if iv < 0:
-                iv = 0
-            counts_map[k] = min(iv, 200)  # cap per-type to sane maximum
+            counts_map[k] = max(0, min(iv, 200))
 
-    max_workers = min(4, max(1, len(payload.types)))
-    logger.info("Creating ThreadPoolExecutor with max_workers=%d", max_workers)
-    fut_map: dict = {}
-    errors: list[str] = []
     difficulties = getattr(payload, "difficulties", None) or {}
+
+    all_questions: list[dict] = []
+    seen_type_count: dict[str, int] = {}
+
+    def _count_questions(qtype: str) -> int:
+        return sum(1 for q in all_questions if q.get("type") == qtype)
+
+    # ---- initial parallel pass ----
+    max_workers = min(4, max(1, len(payload.types)))
+    errors: list[str] = []
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        fut_map = {}
         for q_type in payload.types:
-            per_type_count = counts_map.get(q_type, int(getattr(payload, "count", 1)))
-            try:
-                per_type_count = int(per_type_count)
-            except Exception:
-                per_type_count = 1
-            per_type_count = max(0, min(per_type_count, 200))
+            per_type_count = counts_map.get(q_type, max(0, min(int(getattr(payload, "count", 1)), 200)))
             per_type_difficulty = difficulties.get(q_type, payload.difficulty)
-            _submit_time = _time.perf_counter()
-            logger.info("Submitting generate_questions task for type=%s count=%d difficulty=%s (took %.2fs since route start)", q_type, per_type_count, per_type_difficulty, _submit_time - _route_start)
+            logger.info("Submit type=%s count=%d difficulty=%s", q_type, per_type_count, per_type_difficulty)
             fut = ex.submit(
-                ai_service.generate_questions,
-                payload.role,
-                payload.skills,
-                per_type_difficulty,
-                q_type,
-                per_type_count,
-                payload.job_description,
-                payload.experience_level,
+                _generate_type,
+                payload.role, payload.skills, per_type_difficulty,
+                q_type, per_type_count, payload.job_description, payload.experience_level,
+                1,
             )
             fut_map[fut] = q_type
 
-        logger.info("All %d tasks submitted. Waiting for completion...", len(fut_map))
-        _wait_start = _time.perf_counter()
-        done, not_done = concurrent.futures.wait(
-            list(fut_map.keys()), timeout=120,
-        )
-        _wait_elapsed = _time.perf_counter() - _wait_start
-        logger.info("wait() returned after %.2fs: %d done, %d not_done", _wait_elapsed, len(done), len(not_done))
+        done, not_done = concurrent.futures.wait(list(fut_map.keys()), timeout=120)
         for fut in not_done:
             q_type = fut_map.get(fut, "unknown")
-            logger.error("AI generation task timed out for type=%s", q_type)
-            errors.append(f"{q_type}: timed out after 120s")
+            logger.error("Task timed out for type=%s", q_type)
             fut.cancel()
 
         for fut in done:
             q_type = fut_map.get(fut)
             try:
-                _result_start = _time.perf_counter()
                 questions = fut.result()
-                _result_elapsed = _time.perf_counter() - _result_start
-                logger.info("fut.result() for type=%s returned %d questions after %.2fs", q_type, len(questions or []), _result_elapsed)
-                # Ensure each returned question has the expected type (fallback to q_type)
                 for q in (questions or []):
-                    if not q.get("type") or q.get("type") != q_type:
+                    if q.get("type") != q_type:
                         q["type"] = q_type
                 all_questions.extend(questions or [])
+                logger.info("Initial pass: type=%s got %d questions", q_type, len(questions or []))
+                for i, q in enumerate(questions or []):
+                    opts = q.get("options")
+                    logger.debug("  route item[%d] type=%s prompt=%.50s options=%s ca=%s", i, q.get("type"), q.get("prompt",""), f"list({len(opts)})" if isinstance(opts, list) else type(opts).__name__, q.get("correct_answer"))
             except Exception as e:
-                msg = f"{q_type}: {str(e)}"
-                logger.error("AI generation task failed for type=%s: %s", q_type, e)
-                errors.append(msg)
+                logger.error("Initial pass failed for type=%s: %s", q_type, e)
+                errors.append(f"{q_type}: {e}")
 
-    _post_threadpool = _time.perf_counter()
-    logger.info("ThreadPoolExecutor block completed after %.2fs. errors=%d all_questions=%d", _post_threadpool - _route_start, len(errors), len(all_questions))
+    # ---- retry failed or under-counted sections ----
+    for q_type in payload.types:
+        expected = counts_map.get(q_type, 0)
+        for attempt in range(2, MAX_RETRIES + 1):
+            current = _count_questions(q_type)
+            if current >= expected:
+                break
+            logger.warning("Type=%s expected=%d got=%d retrying (%d/%d)", q_type, expected, current, attempt, MAX_RETRIES)
+            try:
+                questions = _generate_type(
+                    payload.role, payload.skills, difficulties.get(q_type, payload.difficulty),
+                    q_type, expected - current, payload.job_description, payload.experience_level,
+                    attempt,
+                )
+                for q in (questions or []):
+                    if q.get("type") != q_type:
+                        q["type"] = q_type
+                all_questions.extend(questions or [])
+                logger.info("Retry %d for type=%s got %d more questions (total=%d)", attempt, q_type, len(questions or []), _count_questions(q_type))
+            except Exception as e:
+                logger.error("Retry %d failed for type=%s: %s", attempt, q_type, e)
+                if attempt == MAX_RETRIES:
+                    errors.append(f"{q_type}: {e}")
 
-    # Verify generated MCQ/aptitude answers for correctness
+    _elapsed = _time.perf_counter() - _route_start
+    logger.info("Generation complete after %.2fs. errors=%d total_questions=%d", _elapsed, len(errors), len(all_questions))
+    for q_type in payload.types:
+        expected = counts_map.get(q_type, 0)
+        actual = _count_questions(q_type)
+        logger.info("  Section %s: expected=%d actual=%d", q_type, expected, actual)
+
+    # Verify generated MCQ/aptitude answers
     if all_questions:
         try:
             all_questions = ai_service.verify_answers(all_questions)
         except Exception as ve:
             logger.error("Answer verification error: %s", ve)
 
-    if errors and not all_questions:
-        logger.error("All question types failed. Raising 502 HTTPException.")
+    # ---- validate counts ----
+    missing: list[str] = []
+    for q_type in payload.types:
+        expected = counts_map.get(q_type, 0)
+        actual = _count_questions(q_type)
+        if actual < expected:
+            missing.append(f"{q_type}: expected {expected}, got {actual}")
+
+    if missing and not all_questions:
         raise HTTPException(
             status_code=502,
             detail=f"AI question generation failed for all types: {'; '.join(errors)}",
         )
 
-    # Optionally persist to assessment
+    # ---- validate all questions before saving ----
+    TECH_KEYWORDS = re.compile(
+        r"\b(AI|GenAI|LLM|Prompt Engineering|RAG|Python|Java|JavaScript|TypeScript|React|Vue|Angular|SQL|NoSQL|Docker|Kubernetes|API|REST|GraphQL|Machine Learning|Deep Learning|Neural Network|TensorFlow|PyTorch|Node\.?js|Express|FastAPI|Django|Flask|CSS|HTML|AWS|GCP|Azure|CI/CD|Git|Agile|Scrum)\b",
+        flags=re.IGNORECASE,
+    )
+    valid_questions = []
+    seen_prompts: set[str] = set()
+    for q in all_questions:
+        qtype = q.get("type", "")
+        opts = q.get("options")
+        ca = q.get("correct_answer")
+        prompt = str(q.get("prompt",""))
+        prompt_norm = re.sub(r"\s+", " ", prompt).strip().lower()[:100]
+
+        if qtype in ("mcq", "aptitude"):
+            if not (isinstance(opts, list) and len(opts) == 4 and ca is not None and isinstance(ca, int) and 0 <= ca <= 3):
+                logger.warning("Skipping invalid %s — missing options/correct_answer. prompt=%.60s", qtype, prompt[:60])
+                continue
+            if qtype == "aptitude" and TECH_KEYWORDS.search(prompt + " " + " ".join(str(o) for o in (opts or []))):
+                logger.warning("Skipping aptitude with technical content — prompt=%.60s", prompt[:60])
+                continue
+        if prompt_norm in seen_prompts:
+            logger.warning("Skipping duplicate question — prompt=%.60s", prompt[:60])
+            continue
+        seen_prompts.add(prompt_norm)
+        valid_questions.append(q)
+    dropped = len(all_questions) - len(valid_questions)
+    if dropped:
+        logger.warning("Dropped %d invalid/duplicate questions before saving", dropped)
+    all_questions = valid_questions
+
+    # ---- persist to assessment ----
     if assessment_id:
         logger.info("Persisting %d questions to assessment_id=%s", len(all_questions), assessment_id)
         a = db.query(Assessment).filter(Assessment.id == assessment_id).first()
         if not a:
-            logger.error("Assessment %s not found", assessment_id)
             raise HTTPException(status_code=404, detail="Assessment not found")
-        logger.info("Assessment found. Saving questions to DB...")
 
         saved = []
         for i, q in enumerate(all_questions):
+            opts_val = q.get("options")
+            ca_val = q.get("correct_answer")
+            logger.info("SAVE: question[%d] type=%s options=%s ca=%s prompt=%.50s", i, q.get("type"), f"list({len(opts_val)})" if isinstance(opts_val, list) else repr(opts_val), repr(ca_val), str(q.get("prompt",""))[:50])
             question = Question(
                 assessment_id=a.id,
                 type=q.get("type", "mcq"),
                 difficulty=q.get("difficulty", payload.difficulty),
                 prompt=q.get("prompt", ""),
-                options=q.get("options"),
-                correct_answer=q.get("correct_answer"),
+                options=opts_val,
+                correct_answer=ca_val,
                 test_cases=q.get("test_cases"),
                 points=q.get("points", 10),
                 order=i,
             )
             db.add(question)
             saved.append(question)
-        logger.info("About to commit %d questions...", len(saved))
         db.commit()
-        logger.info("Questions committed successfully.")
-        _total_elapsed = _time.perf_counter() - _route_start
-        logger.info("=== GENERATE QUESTIONS COMPLETED in %.2fs ===", _total_elapsed)
+        logger.info("Committed %d questions.", len(saved))
 
         return {
             "generated": len(all_questions),
             "saved_to_assessment": assessment_id,
+            "partial": bool(missing),
+            "missing": missing if missing else None,
             "questions": [
                 {
                     "id": str(q.id),
                     "type": q.type,
                     "difficulty": q.difficulty,
-                    "prompt": q.prompt[:100] + "..." if len(q.prompt) > 100 else q.prompt,
+                    "prompt": q.prompt,
+                    "options": q.options,
+                    "correct_answer": q.correct_answer,
+                    "test_cases": q.test_cases,
+                    "points": q.points,
                 }
                 for q in saved
             ],
         }
 
-    _total_elapsed = _time.perf_counter() - _route_start
-    logger.info("=== GENERATE QUESTIONS COMPLETED (no assessment_id) in %.2fs ===", _total_elapsed)
-    return {"generated": len(all_questions), "questions": all_questions}
+    return {
+        "generated": len(all_questions),
+        "questions": all_questions,
+        "partial": bool(missing),
+        "missing": missing if missing else None,
+    }
 
 
 @router.post("/evaluate")
@@ -361,7 +442,7 @@ def evaluate_candidate(
         per_question_results.append({
             "question_id": str(sub.question_id),
             "type": "coding",
-            "prompt": q.prompt[:200] if q else "N/A",
+            "prompt": q.prompt if q else "N/A",
             "verdict": sub.verdict,
             "passed_cases": sub.passed_cases,
             "total_cases": sub.total_cases,
@@ -377,7 +458,7 @@ def evaluate_candidate(
         per_question_results.append({
             "question_id": str(ans.question_id),
             "type": q.type if q else "mcq",
-            "prompt": q.prompt[:200] if q else "N/A",
+            "prompt": q.prompt if q else "N/A",
             "answer_index": ans.answer_index,
             "is_correct": ans.is_correct,
             "correct_index": correct_idx,
